@@ -7,6 +7,7 @@ import {
   AttendanceReport,
   KategoriList,
   QueueItem,
+  FailedQueueItem,
   AdminTransaction,
   MerchantListsResponse
 } from '../types';
@@ -22,9 +23,13 @@ interface AppContextType {
   
   // Offline & Sync
   pendingQueue: QueueItem[];
+  failedQueue: FailedQueueItem[];
   isSyncing: boolean;
   isOnline: boolean;
   addToQueue: (type: QueueItem['type'], data: any) => void;
+  retryFailedItem: (id: number) => void;
+  dismissFailedItem: (id: number) => void;
+  flushQueueNow: () => Promise<void>;
   
   // App Data
   masterData: MasterDataResponse | null;
@@ -119,6 +124,7 @@ interface AppContextType {
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 const QUEUE_STORAGE_KEY = 'pasarmarket_queue';
+const FAILED_QUEUE_STORAGE_KEY = 'pasarmarket_failed_queue';
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
@@ -132,9 +138,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [pendingQueue, setPendingQueue] = useState<QueueItem[]>(() => {
-    const saved = localStorage.getItem(QUEUE_STORAGE_KEY);
-    return saved ? JSON.parse(saved) : [];
+    try {
+      const saved = localStorage.getItem(QUEUE_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
   });
+  const [failedQueue, setFailedQueue] = useState<FailedQueueItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(FAILED_QUEUE_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const pendingQueueRef = useRef<QueueItem[]>(pendingQueue);
+  const failedQueueRef = useRef<FailedQueueItem[]>(failedQueue);
+  const isOnlineRef = useRef<boolean>(isOnline);
+  const isSyncingRef = useRef<boolean>(false);
 
   // App Data (hydrated immediately from real Spreadsheet cache saved at login)
   const [masterData, setMasterData] = useState<MasterDataResponse | null>(() => {
@@ -208,15 +231,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedLapakId, setSelectedLapakId] = useState<string | null>(null);
   const [returnToAbsensiFlag, setReturnToAbsensiFlag] = useState<boolean>(false);
 
-  // Sync Queue to LocalStorage
+  // Sync Queue & Failed Queue to LocalStorage + keep refs fresh
   useEffect(() => {
-    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pendingQueue));
+    pendingQueueRef.current = pendingQueue;
+    try {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pendingQueue));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [pendingQueue]);
+
+  useEffect(() => {
+    failedQueueRef.current = failedQueue;
+    try {
+      localStorage.setItem(FAILED_QUEUE_STORAGE_KEY, JSON.stringify(failedQueue));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [failedQueue]);
+
+  useEffect(() => {
+    isOnlineRef.current = isOnline;
+    if (isOnline && pendingQueueRef.current.length > 0) {
+      flushQueueNow();
+    }
+  }, [isOnline]);
 
   // Online / Offline Listeners
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
+    const handleOnline = () => {
+      isOnlineRef.current = true;
+      setIsOnline(true);
+    };
+    const handleOffline = () => {
+      isOnlineRef.current = false;
+      setIsOnline(false);
+    };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
@@ -225,13 +275,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Sync Queue Worker
+  // Retry Worker (5 detik hanya sebagai cadangan bila koneksi sempat terputus / antrean tertahan)
   useEffect(() => {
     const timer = setInterval(() => {
-      processQueue();
+      if (isOnlineRef.current && pendingQueueRef.current.length > 0 && !isSyncingRef.current) {
+        flushQueueNow();
+      }
     }, 5000);
     return () => clearInterval(timer);
-  }, [pendingQueue, isOnline, isSyncing]);
+  }, []);
 
   // Fetch Petugas List live on mount (preserves real cache if offline)
   useEffect(() => {
@@ -265,48 +317,174 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveView(view);
   };
 
+  const flushQueueNow = async () => {
+    if (!isOnlineRef.current || pendingQueueRef.current.length === 0 || isSyncingRef.current) {
+      return;
+    }
+
+    isSyncingRef.current = true;
+    setIsSyncing(true);
+    let sentAnySuccess = false;
+
+    try {
+      while (isOnlineRef.current && pendingQueueRef.current.length > 0) {
+        const item = pendingQueueRef.current[0];
+        let res: api.SaveTxResult;
+
+        if (item.type === 'RETRIBUSI') {
+          res = await api.simpanRetribusi(item.data);
+        } else if (item.type === 'MASUK') {
+          res = await api.simpanTransMasuk(item.data);
+        } else {
+          res = await api.simpanTransKeluar(item.data);
+        }
+
+        if (res.ok) {
+          sentAnySuccess = true;
+          const nextPending = pendingQueueRef.current.filter(q => q.id !== item.id);
+          pendingQueueRef.current = nextPending;
+          setPendingQueue(nextPending);
+          try {
+            localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextPending));
+          } catch {
+            // ignore
+          }
+          if (item.type === 'RETRIBUSI') {
+            const updatedMaster = api.getCachedMasterData();
+            if (updatedMaster) {
+              setMasterData({ ...updatedMaster, lapak: { ...updatedMaster.lapak }, paid: { ...updatedMaster.paid } });
+            }
+          }
+        } else if (res.errorType === 'SERVER_REJECTED') {
+          // Jangan pernah membuang item yang ditolak server secara diam-diam!
+          const nextPending = pendingQueueRef.current.filter(q => q.id !== item.id);
+          pendingQueueRef.current = nextPending;
+          setPendingQueue(nextPending);
+          try {
+            localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextPending));
+          } catch {
+            // ignore
+          }
+
+          const nowTime = new Date().toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit'
+          });
+          const failedEntry: FailedQueueItem = {
+            ...item,
+            reason: res.message || 'Server menolak menyimpan transaksi ini.',
+            failedAt: nowTime
+          };
+          const nextFailed = [failedEntry, ...failedQueueRef.current.filter(f => f.id !== item.id)];
+          failedQueueRef.current = nextFailed;
+          setFailedQueue(nextFailed);
+          try {
+            localStorage.setItem(FAILED_QUEUE_STORAGE_KEY, JSON.stringify(nextFailed));
+          } catch {
+            // ignore
+          }
+        } else {
+          // NETWORK_ERROR: tetap simpan di antrean & berhenti sejenak sampai retry 5 detik / online kembali
+          const nextPending = [...pendingQueueRef.current];
+          if (nextPending[0] && nextPending[0].id === item.id) {
+            nextPending[0] = { ...nextPending[0], retry: nextPending[0].retry + 1 };
+            if (nextPending.length > 1 && nextPending[0].retry > 3) {
+              const delayed = nextPending.shift();
+              if (delayed) nextPending.push({ ...delayed, retry: 0 });
+            }
+          }
+          pendingQueueRef.current = nextPending;
+          setPendingQueue(nextPending);
+          try {
+            localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextPending));
+          } catch {
+            // ignore
+          }
+          break;
+        }
+      }
+    } finally {
+      isSyncingRef.current = false;
+      setIsSyncing(false);
+      if (sentAnySuccess) {
+        refreshDashboardData().catch(() => {});
+      }
+    }
+  };
+
   const addToQueue = (type: QueueItem['type'], data: any) => {
     const newItem: QueueItem = {
-      id: Date.now(),
+      id: Date.now() + Math.floor(Math.random() * 1000),
       type,
       data,
       retry: 0
     };
-    setPendingQueue(prev => [...prev, newItem]);
+
+    // 1. Simpan instan ke state & localStorage antrean
+    const nextPending = [...pendingQueueRef.current, newItem];
+    pendingQueueRef.current = nextPending;
+    setPendingQueue(nextPending);
+    try {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextPending));
+    } catch {
+      // ignore
+    }
+
+    // 2. Untuk retribusi, langsung tandai lunas & riwayat 5 minggu di cache lokal secara instan
+    if (type === 'RETRIBUSI') {
+      const updatedMaster = api.markLocalRetribusiPaid(data);
+      if (updatedMaster) {
+        setMasterData({ ...updatedMaster, lapak: { ...updatedMaster.lapak }, paid: { ...updatedMaster.paid } });
+      }
+    }
+
+    // 3. Langsung kirim ke server DI BELAKANG LAYAR detik itu juga (0 ms delay)
+    setTimeout(() => {
+      flushQueueNow();
+    }, 0);
   };
 
-  const processQueue = async () => {
-    if (!isOnline || pendingQueue.length === 0 || isSyncing) return;
-    setIsSyncing(true);
+  const retryFailedItem = (id: number) => {
+    const target = failedQueueRef.current.find(f => f.id === id);
+    if (!target) return;
 
-    const item = pendingQueue[0];
+    const nextFailed = failedQueueRef.current.filter(f => f.id !== id);
+    failedQueueRef.current = nextFailed;
+    setFailedQueue(nextFailed);
     try {
-      if (item.type === 'RETRIBUSI') {
-        await api.simpanRetribusi(item.data);
-        const updatedMaster = api.getCachedMasterData();
-        if (updatedMaster) setMasterData(updatedMaster);
-      } else if (item.type === 'MASUK') {
-        await api.simpanTransMasuk(item.data);
-      } else if (item.type === 'KELUAR') {
-        await api.simpanTransKeluar(item.data);
-      }
-      setPendingQueue(prev => prev.slice(1));
-    } catch (err) {
-      console.error('Failed to sync queue item:', err);
-      // Increment retry or move to back if repeatedly failed
-      setPendingQueue(prev => {
-        const updated = [...prev];
-        if (updated[0]) {
-          updated[0].retry += 1;
-          if (updated[0].retry > 3) {
-            const failed = updated.shift();
-            if (failed) updated.push(failed);
-          }
-        }
-        return updated;
-      });
-    } finally {
-      setIsSyncing(false);
+      localStorage.setItem(FAILED_QUEUE_STORAGE_KEY, JSON.stringify(nextFailed));
+    } catch {
+      // ignore
+    }
+
+    const requeued: QueueItem = {
+      id: target.id,
+      type: target.type,
+      data: target.data,
+      retry: 0
+    };
+    const nextPending = [...pendingQueueRef.current, requeued];
+    pendingQueueRef.current = nextPending;
+    setPendingQueue(nextPending);
+    try {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextPending));
+    } catch {
+      // ignore
+    }
+
+    setTimeout(() => {
+      flushQueueNow();
+    }, 0);
+  };
+
+  const dismissFailedItem = (id: number) => {
+    const nextFailed = failedQueueRef.current.filter(f => f.id !== id);
+    failedQueueRef.current = nextFailed;
+    setFailedQueue(nextFailed);
+    try {
+      localStorage.setItem(FAILED_QUEUE_STORAGE_KEY, JSON.stringify(nextFailed));
+    } catch {
+      // ignore
     }
   };
 
@@ -488,6 +666,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const master = await api.fetchAllMasterData();
       if (master) {
+        // Lindungi status lunas lokal untuk transaksi retribusi yang masih antre / sedang dikirim
+        const pendingRet = pendingQueueRef.current.filter(q => q.type === 'RETRIBUSI');
+        if (pendingRet.length > 0) {
+          const today = new Date();
+          const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+          const todayShort = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}`;
+
+          pendingRet.forEach(q => {
+            const isTodayTx = !q.data?.tanggalInput || q.data.tanggalInput === todayIso;
+            const ids: string[] = Array.isArray(q.data?.linkedLapak) && q.data.linkedLapak.length > 0
+              ? q.data.linkedLapak
+              : [q.data?.idLapak];
+            ids.forEach(rawId => {
+              const id = String(rawId || '').trim();
+              if (!id) return;
+              if (isTodayTx) master.paid[id] = true;
+              const lapak = master.lapak[id];
+              if (lapak && Array.isArray(lapak.history)) {
+                lapak.history = lapak.history.map(h =>
+                  h.tgl === todayShort ? { ...h, status: 1 } : h
+                );
+              }
+            });
+          });
+          api.saveLocalMasterData(master);
+        }
         setMasterData(master);
         setMasterSyncError(null);
       } else {
@@ -587,9 +791,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         switchView,
         
         pendingQueue,
+        failedQueue,
         isSyncing,
         isOnline,
         addToQueue,
+        retryFailedItem,
+        dismissFailedItem,
+        flushQueueNow,
         
         masterData,
         setMasterData,

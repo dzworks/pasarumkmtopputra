@@ -702,6 +702,83 @@ function ensureSheetMatchesSpec(ss, spec, report) {
 }
 
 /**
+ * Menulis nilai ke sel secara aman terhadap aturan Data Validation dropdown Google Sheets:
+ * - Jika nilai kosong / "-" dan sel punya validasi -> clearContent() agar tidak melanggar dropdown
+ * - Jika sel punya VALUE_IN_LIST / VALUE_IN_RANGE dan nilai tidak termasuk -> fallback ke opsi yang valid (prioritaskan preferredFallback / "Non Warga TPR") atau lewati tanpa crash
+ */
+function safeSetValidatedValue(range, value, preferredFallback) {
+  var strVal = (value === null || value === undefined) ? "" : String(value).trim();
+  if (!strVal || strVal === "-") {
+    try {
+      var emptyRule = range.getDataValidation();
+      if (emptyRule) {
+        range.clearContent();
+        return false;
+      }
+    } catch (e) {}
+    range.setValue(value);
+    return false;
+  }
+
+  var rule = null;
+  try { rule = range.getDataValidation(); } catch (e) {}
+  if (!rule) {
+    range.setValue(value);
+    return true;
+  }
+
+  var allowed = [];
+  try {
+    var criteriaType = rule.getCriteriaType();
+    var args = rule.getCriteriaValues() || [];
+    if (criteriaType === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST && Array.isArray(args[0])) {
+      for (var i = 0; i < args[0].length; i++) {
+        var opt = String(args[0][i] || "").trim();
+        if (opt) allowed.push(opt);
+      }
+    } else if (criteriaType === SpreadsheetApp.DataValidationCriteria.VALUE_IN_RANGE && args[0]) {
+      var vals = args[0].getValues();
+      for (var r = 0; r < vals.length; r++) {
+        for (var c = 0; c < vals[r].length; c++) {
+          var rOpt = String(vals[r][c] || "").trim();
+          if (rOpt) allowed.push(rOpt);
+        }
+      }
+    }
+  } catch (e) {}
+
+  if (allowed.length > 0) {
+    var valLow = strVal.toLowerCase();
+    for (var a = 0; a < allowed.length; a++) {
+      if (allowed[a].toLowerCase() === valLow) {
+        range.setValue(allowed[a]);
+        return true;
+      }
+    }
+    var prefList = [preferredFallback, "Non Warga TPR"];
+    for (var p = 0; p < prefList.length; p++) {
+      var pref = String(prefList[p] || "").trim().toLowerCase();
+      if (!pref) continue;
+      for (var b = 0; b < allowed.length; b++) {
+        if (allowed[b].toLowerCase() === pref) {
+          range.setValue(allowed[b]);
+          return true;
+        }
+      }
+    }
+    // Jika tetap tidak ada opsi yang cocok, lewati agar tidak memicu exception validasi data
+    return false;
+  }
+
+  try {
+    range.setValue(value);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
  * Mengaudit seluruh 9 sheet panduan + Audit_Log, mengisi data awal sheet kosong,
  * mengonversi ID_Pedagang ke PDG-YYMMNNN berbasis histori Retribusi sejak awal,
  * menautkan StandDagang & Retribusi, serta mencatat laporan ke Audit_Log.
@@ -927,7 +1004,7 @@ function auditAndRepairDatabaseSchema(ss, options) {
           status: "Aktif",
           nama: sNama,
           nameKey: sNameKey,
-          warga: sWarga || "Pedagang Pasar",
+          warga: sWarga || "Non Warga TPR",
           wa: sWA || "-",
           kategori: sKategori || "Kuliner",
           catatan: "",
@@ -1037,7 +1114,7 @@ function auditAndRepairDatabaseSchema(ss, options) {
       targetRowArr[mCols.idPedagang] = item.finalId;
       targetRowArr[mCols.status] = finalStatus;
       targetRowArr[mCols.nama] = item.nama;
-      targetRowArr[mCols.warga] = item.warga || "Pedagang Pasar";
+      targetRowArr[mCols.warga] = item.warga || "Non Warga TPR";
       targetRowArr[mCols.wa] = item.wa || "-";
       targetRowArr[mCols.kategori] = item.kategori || "Kuliner";
       targetRowArr[mCols.catatan] = item.catatan || "";
@@ -1089,16 +1166,18 @@ function auditAndRepairDatabaseSchema(ss, options) {
               standProfileFilled++;
             }
             if (!String(sData[rIdx][8] || "").trim() && stEnt.warga) {
-              sheetStand.getRange(sheetRowNum, 9).setValue(stEnt.warga);
-              standProfileFilled++;
+              if (safeSetValidatedValue(sheetStand.getRange(sheetRowNum, 9), stEnt.warga, "Non Warga TPR")) {
+                standProfileFilled++;
+              }
             }
             if (!String(sData[rIdx][10] || "").trim() && stEnt.wa) {
               sheetStand.getRange(sheetRowNum, 11).setValue(stEnt.wa);
               standProfileFilled++;
             }
             if (!String(sData[rIdx][11] || "").trim() && stEnt.kategori) {
-              sheetStand.getRange(sheetRowNum, 12).setValue(stEnt.kategori);
-              standProfileFilled++;
+              if (safeSetValidatedValue(sheetStand.getRange(sheetRowNum, 12), stEnt.kategori, "Kuliner")) {
+                standProfileFilled++;
+              }
             }
           }
         }
@@ -1238,20 +1317,20 @@ function writeStandMerchantFields(sheetStand, rowNum, idPedagang, profile) {
     sheetStand.getRange(rowNum, 2).setValue("Kosong");
     sheetStand.getRange(rowNum, 3).setValue("-");
     sheetStand.getRange(rowNum, 4).setValue("Kosong");
-    sheetStand.getRange(rowNum, 5).setValue("");
-    sheetStand.getRange(rowNum, 8).setValue("");
-    sheetStand.getRange(rowNum, 9).setValue("-");
+    sheetStand.getRange(rowNum, 5).clearContent();
+    sheetStand.getRange(rowNum, 8).clearContent();
+    safeSetValidatedValue(sheetStand.getRange(rowNum, 9), "", "");
     sheetStand.getRange(rowNum, 10).setValue(false);
     sheetStand.getRange(rowNum, 11).setValue("-");
-    sheetStand.getRange(rowNum, 12).setValue("-");
-    sheetStand.getRange(rowNum, standIdPdgCol + 1).setValue("");
+    safeSetValidatedValue(sheetStand.getRange(rowNum, 12), "", "");
+    sheetStand.getRange(rowNum, standIdPdgCol + 1).clearContent();
     return;
   }
 
   sheetStand.getRange(rowNum, 2).setValue(profile.nama || "Kosong");
   if (profile.jenis !== undefined) sheetStand.getRange(rowNum, 3).setValue(profile.jenis || "Stand Dagang");
   sheetStand.getRange(rowNum, 4).setValue("Aktif");
-  sheetStand.getRange(rowNum, 5).setValue(""); // Putuskan Group_ID lama; relasi kini lewat ID_Pedagang
+  sheetStand.getRange(rowNum, 5).clearContent(); // Putuskan Group_ID lama; relasi kini lewat ID_Pedagang
   if (profile.retribusi !== undefined && profile.retribusi !== null && profile.retribusi !== "") {
     sheetStand.getRange(rowNum, 6).setValue(Number(profile.retribusi) || 0);
   }
@@ -1261,10 +1340,14 @@ function writeStandMerchantFields(sheetStand, rowNum, idPedagang, profile) {
   if (profile.joinDate !== undefined) {
     sheetStand.getRange(rowNum, 8).setValue(parseDateSafe(profile.joinDate) || new Date());
   }
-  if (profile.warga !== undefined) sheetStand.getRange(rowNum, 9).setValue(profile.warga || "Pedagang Pasar");
+  if (profile.warga !== undefined) {
+    safeSetValidatedValue(sheetStand.getRange(rowNum, 9), profile.warga || "Non Warga TPR", "Non Warga TPR");
+  }
   if (profile.surat !== undefined) sheetStand.getRange(rowNum, 10).setValue(Boolean(profile.surat));
   if (profile.wa !== undefined) sheetStand.getRange(rowNum, 11).setValue(profile.wa || "-");
-  if (profile.kategori !== undefined) sheetStand.getRange(rowNum, 12).setValue(profile.kategori || "Kuliner");
+  if (profile.kategori !== undefined) {
+    safeSetValidatedValue(sheetStand.getRange(rowNum, 12), profile.kategori || "Kuliner", "Kuliner");
+  }
   sheetStand.getRange(rowNum, standIdPdgCol + 1).setValue(idPedagang);
 }
 
@@ -2330,69 +2413,128 @@ function simpanRetribusi(form) {
 
   try {
     var ss = SpreadsheetApp.openById(SS_ID);
-    ensureRelationalSchema(ss);
 
     var sheet = getSheet(ss, "Retribusi", "Trans_Retribusi");
+    if (!sheet) {
+      return { status: "ERROR", message: "Sheet 'Retribusi' tidak ditemukan di Spreadsheet." };
+    }
     var sheetStand = getSheet(ss, "StandDagang", "Master_Lapak");
+    var tz = Session.getScriptTimeZone();
 
     var transDate = new Date();
     if (form.tanggalInput) {
-      var parts = form.tanggalInput.split('-');
-      transDate = new Date(parts[0], parts[1] - 1, parts[2]);
-      var now = new Date();
-      transDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds());
+      var parts = String(form.tanggalInput).split('-');
+      if (parts.length === 3) {
+        var now = new Date();
+        transDate = new Date(
+          parseInt(parts[0], 10),
+          parseInt(parts[1], 10) - 1,
+          parseInt(parts[2], 10),
+          now.getHours(),
+          now.getMinutes(),
+          now.getSeconds()
+        );
+      }
     }
 
-    var transDateStr = Utilities.formatDate(transDate, Session.getScriptTimeZone(), "dd/MM/yyyy");
-    var dataCek = sheet.getDataRange().getValues();
-    var lapakList = form.linkedLapak || [form.idLapak];
+    var transDateOnly = new Date(transDate.getFullYear(), transDate.getMonth(), transDate.getDate());
+    var transDateStr = Utilities.formatDate(transDate, tz, "dd/MM/yyyy");
 
-    for (var i = dataCek.length - 1; i >= 1; i--) {
-      var rowDate = dataCek[i][0];
-      var rowID = String(dataCek[i][2]);
+    // Deduplikasi & bersihkan daftar lapak
+    var rawList = Array.isArray(form.linkedLapak) && form.linkedLapak.length > 0
+      ? form.linkedLapak
+      : [form.idLapak];
+    var lapakList = [];
+    for (var l = 0; l < rawList.length; l++) {
+      var cleanLapakId = String(rawList[l] || "").trim();
+      if (cleanLapakId && lapakList.indexOf(cleanLapakId) === -1) {
+        lapakList.push(cleanLapakId);
+      }
+    }
+    if (lapakList.length === 0) {
+      return { status: "FAILED", message: "ID Lapak tidak valid atau kosong." };
+    }
 
-      if (rowDate instanceof Date) {
-        var rowDateStr = Utilities.formatDate(rowDate, Session.getScriptTimeZone(), "dd/MM/yyyy");
+    // Tail-read cepat untuk cek duplikasi pembayaran pada tanggal transaksi
+    var recentRows = getRecentRetribusiRows(sheet, transDateOnly, 250);
+    for (var i = 0; i < recentRows.length; i++) {
+      var rowDateOnly = parseDateSafe(recentRows[i][0]);
+      var rowID = String(recentRows[i][2] || "").trim();
+      if (rowDateOnly) {
+        var rowDateStr = Utilities.formatDate(rowDateOnly, tz, "dd/MM/yyyy");
         if (rowDateStr === transDateStr && lapakList.indexOf(rowID) !== -1) {
-          return { status: "FAILED", message: "Gagal: Lapak " + rowID + " sudah tercatat bayar pada tanggal " + transDateStr };
+          return {
+            status: "FAILED",
+            message: "Lapak " + rowID + " sudah tercatat bayar pada tanggal " + transDateStr + "."
+          };
         }
       }
     }
 
-    // Ambil ID_Pedagang aktif dari StandDagang bila tidak dikirim dari form
-    var standIdPdgCol = getSheetColIdx(sheetStand, ["ID_Pedagang"], 12);
+    // Baca StandDagang sekali untuk memetakan ID_Pedagang dan nama penyewa saat ini
+    var standIdPdgCol = sheetStand ? getSheetColIdx(sheetStand, ["ID_Pedagang"], 12) : 12;
     var retIdPdgCol = getSheetColIdx(sheet, ["ID_Pedagang"], 7);
 
-    var standPedagangMap = {};
-    if (sheetStand) {
+    var standInfoMap = {};
+    if (sheetStand && sheetStand.getLastRow() > 1) {
       var sData = sheetStand.getDataRange().getValues();
       for (var s = 1; s < sData.length; s++) {
-        standPedagangMap[String(sData[s][0] || "").trim()] = String(sData[s][standIdPdgCol] || "").trim();
+        var sLapakId = String(sData[s][0] || "").trim();
+        if (!sLapakId) continue;
+        standInfoMap[sLapakId] = {
+          idPedagang: String(sData[s][standIdPdgCol] || "").trim(),
+          nama: String(sData[s][1] || "").trim(),
+          status: String(sData[s][3] || "").trim()
+        };
       }
     }
 
     var jumlahLapak = lapakList.length;
     var retribusiPerLapak = (Number(form.retribusi) || 0) / jumlahLapak;
     var listrikPerLapak = (Number(form.listrik) || 0) / jumlahLapak;
+    var submittedName = String(form.namaPenyewa || "").trim();
 
-    lapakList.forEach(function(currentID) {
-      var idTrans = "RET-" + Math.floor(Math.random() * 100000);
-      var pdgId = String(form.idPedagang || standPedagangMap[currentID] || "").trim();
+    var savedIds = [];
+    var idTransList = [];
+
+    for (var idx = 0; idx < lapakList.length; idx++) {
+      var currentID = lapakList[idx];
+      var standMeta = standInfoMap[currentID] || { idPedagang: "", nama: "", status: "" };
+      var idTrans = "RET-" + Utilities.formatDate(transDate, tz, "yyMMdd") + "-" + Math.floor(1000 + Math.random() * 9000);
+      var pdgId = String(form.idPedagang || standMeta.idPedagang || "").trim();
+      var namaToSave = submittedName || standMeta.nama || "-";
+
       var retRow = [
         transDate,
         idTrans,
         currentID,
-        form.namaPenyewa,
+        namaToSave,
         retribusiPerLapak,
         listrikPerLapak,
-        form.petugas
+        form.petugas || "Petugas"
       ];
       while (retRow.length <= retIdPdgCol) retRow.push("");
       retRow[retIdPdgCol] = pdgId;
       sheet.appendRow(retRow);
-      updatePenyewaLapak(currentID, form.namaPenyewa);
-    });
-    return { status: "SUCCESS" };
+
+      // Perbarui StandDagang/MasterPedagang hanya bila nama penyewa benar-benar berubah atau status belum Aktif
+      var isNameChanged = Boolean(submittedName && standMeta.nama && submittedName !== standMeta.nama);
+      var isNotActive = Boolean(standMeta.status && standMeta.status.toLowerCase() !== "aktif");
+      if (isNameChanged || isNotActive) {
+        updatePenyewaLapak(currentID, namaToSave);
+      }
+
+      savedIds.push(currentID);
+      idTransList.push(idTrans);
+    }
+
+    return {
+      status: "SUCCESS",
+      message: "Retribusi " + savedIds.join(", ") + " tersimpan.",
+      savedIds: savedIds,
+      idTransList: idTransList,
+      transDateStr: transDateStr
+    };
   } catch (e) {
     return { status: "FAILED", message: "Gagal menyimpan: " + e };
   } finally {
@@ -2458,30 +2600,40 @@ function prosesTutupBuku(dataRekap, petugas, username) {
   try {
     var ss = SpreadsheetApp.openById(SS_ID);
     var sheet = getSheet(ss, "RekapHarian", "Rekap_Harian");
-    if (!sheet) throw new Error("Sheet RekapHarian tidak ditemukan");
+    if (!sheet) {
+      return { status: "ERROR", message: "Sheet RekapHarian tidak ditemukan di Spreadsheet." };
+    }
 
     var now = new Date();
+    var tz = Session.getScriptTimeZone();
     var targetDateStr = (dataRekap && dataRekap.tgl)
       ? normalizeDateStr(dataRekap.tgl)
-      : Utilities.formatDate(now, Session.getScriptTimeZone(), "dd/MM/yyyy");
-    var timeStr = Utilities.formatDate(now, Session.getScriptTimeZone(), "HH:mm");
+      : Utilities.formatDate(now, tz, "dd/MM/yyyy");
+    var timeStr = Utilities.formatDate(now, tz, "HH:mm");
 
     if (sheet.getLastRow() > 1) {
       var dataExisting = sheet.getDataRange().getValues();
       for (var r = dataExisting.length - 1; r >= 1; r--) {
         var existingDateStr = normalizeDateStr(dataExisting[r][0]);
-        if (existingDateStr) {
-          if (existingDateStr === targetDateStr) {
-            return "Data tanggal " + targetDateStr + " sudah pernah dikunci sebelumnya.";
-          }
-          break;
+        if (existingDateStr && existingDateStr === targetDateStr) {
+          return {
+            status: "SUCCESS",
+            alreadyLocked: true,
+            message: "Data tanggal " + targetDateStr + " sudah pernah dikunci sebelumnya."
+          };
         }
       }
     }
 
-    var masukVal = Number(dataRekap && dataRekap.masuk) || 0;
-    var keluarVal = Number(dataRekap && dataRekap.keluar) || 0;
-    var saldoVal = Number(dataRekap && dataRekap.saldo) || (masukVal - keluarVal);
+    var masukVal = Number(dataRekap && dataRekap.masuk);
+    if (isNaN(masukVal)) masukVal = 0;
+    var keluarVal = Number(dataRekap && dataRekap.keluar);
+    if (isNaN(keluarVal)) keluarVal = 0;
+    var rawSaldo = (dataRekap && dataRekap.saldo !== undefined && dataRekap.saldo !== null)
+      ? Number(dataRekap.saldo)
+      : NaN;
+    var saldoVal = !isNaN(rawSaldo) ? rawSaldo : (masukVal - keluarVal);
+    var petugasName = String(petugas || username || "Petugas").trim();
 
     sheet.appendRow([
       targetDateStr,
@@ -2489,19 +2641,27 @@ function prosesTutupBuku(dataRekap, petugas, username) {
       keluarVal,
       saldoVal,
       timeStr,
-      petugas
+      petugasName
     ]);
 
     if (saldoVal > 0) {
       var sheetKeluar = getSheet(ss, "TransKeluar", "Trans_Operasional");
       if (sheetKeluar) {
         var idTrans = "SETOR-" + Math.floor(Math.random() * 100000);
-        sheetKeluar.appendRow([now, idTrans, "TUTUP_BUKU", "Setoran Harian (" + targetDateStr + ")", saldoVal, "-", petugas]);
+        sheetKeluar.appendRow([now, idTrans, "TUTUP_BUKU", "Setoran Harian (" + targetDateStr + ")", saldoVal, "-", petugasName]);
       }
     }
-    return "Tutup Buku Tanggal " + targetDateStr + " Berhasil! Data telah dikunci.";
+
+    return {
+      status: "SUCCESS",
+      alreadyLocked: false,
+      tgl: targetDateStr,
+      waktuKunci: timeStr,
+      petugasKunci: petugasName,
+      message: "Tutup Buku Tanggal " + targetDateStr + " Berhasil! Data telah disimpan ke RekapHarian."
+    };
   } catch (e) {
-    throw new Error("Gagal Tutup Buku: " + e);
+    return { status: "ERROR", message: "Gagal Tutup Buku: " + e };
   }
 }
 

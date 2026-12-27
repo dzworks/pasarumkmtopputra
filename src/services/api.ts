@@ -397,81 +397,189 @@ export async function addWaitingListMerchant(
   throw new Error('Gagal menambah daftar tunggu ke server.');
 }
 
-export async function simpanRetribusi(form: Record<string, any>): Promise<{ status: string; message?: string }> {
-  const remote = await requestGas<{ status?: string; message?: string }>('simpanRetribusi', { form }, 'POST');
-  if (remote && remote.status) {
-    if (remote.status === 'SUCCESS') {
-      const cached = getCachedMasterData();
-      if (cached) {
-        const linkedList: string[] = form.linkedLapak || [form.idLapak];
-        const targetDate = form.tanggalInput ? new Date(form.tanggalInput) : new Date();
-        const dd = String(targetDate.getDate()).padStart(2, '0');
-        const mm = String(targetDate.getMonth() + 1).padStart(2, '0');
-        const targetShort = `${dd}/${mm}`;
+export interface SaveTxResult {
+  ok: boolean;
+  status?: string;
+  errorType?: 'SERVER_REJECTED' | 'NETWORK_ERROR';
+  message?: string;
+  savedIds?: string[];
+  idTransList?: string[];
+}
 
-        linkedList.forEach((id: string) => {
-          cached.paid[id] = true;
-          const lapak = cached.lapak[id];
-          if (lapak) {
-            if (form.namaPenyewa) {
-              lapak.nama = form.namaPenyewa;
-            }
-            if (Array.isArray(lapak.history)) {
-              lapak.history = lapak.history.map((h) =>
-                h.tgl === targetShort ? { ...h, status: 1 } : h
-              );
-            }
-          }
-        });
-        saveLocalMasterData(cached);
+export function markLocalRetribusiPaid(form: Record<string, any>): MasterDataResponse | null {
+  const cached = getCachedMasterData();
+  if (!cached) return null;
+
+  const linkedList: string[] = Array.isArray(form.linkedLapak) && form.linkedLapak.length > 0
+    ? form.linkedLapak
+    : [form.idLapak];
+
+  const today = new Date();
+  const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const isTodayTx = !form.tanggalInput || form.tanggalInput === todayIso;
+
+  const targetParts = typeof form.tanggalInput === 'string' && form.tanggalInput.includes('-')
+    ? form.tanggalInput.split('-')
+    : null;
+  const targetShort = targetParts && targetParts.length === 3
+    ? `${targetParts[2].padStart(2, '0')}/${targetParts[1].padStart(2, '0')}`
+    : `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}`;
+
+  linkedList.forEach((rawId: string) => {
+    const id = String(rawId || '').trim();
+    if (!id) return;
+    if (isTodayTx) {
+      cached.paid[id] = true;
+    }
+    const lapak = cached.lapak[id];
+    if (lapak) {
+      if (form.namaPenyewa && form.namaPenyewa !== 'Lapak Kosong') {
+        lapak.nama = form.namaPenyewa;
+      }
+      if (Array.isArray(lapak.history)) {
+        lapak.history = lapak.history.map((h) =>
+          h.tgl === targetShort ? { ...h, status: 1 } : h
+        );
       }
     }
-    return { status: remote.status, message: remote.message };
+  });
+
+  saveLocalMasterData(cached);
+  return cached;
+}
+
+export async function simpanRetribusi(form: Record<string, any>): Promise<SaveTxResult> {
+  const result = await requestGasDetailed<{
+    status?: string;
+    message?: string;
+    savedIds?: string[];
+    idTransList?: string[];
+  }>('simpanRetribusi', { form }, 'POST', 25000);
+
+  if (!result.data) {
+    return {
+      ok: false,
+      errorType: 'NETWORK_ERROR',
+      message: result.errorMessage || 'Gagal terhubung ke server saat menyimpan retribusi.'
+    };
   }
-  throw new Error('Gagal menyimpan retribusi ke server.');
+
+  if (result.data.status === 'SUCCESS') {
+    markLocalRetribusiPaid(form);
+    return {
+      ok: true,
+      status: 'SUCCESS',
+      message: result.data.message,
+      savedIds: result.data.savedIds,
+      idTransList: result.data.idTransList
+    };
+  }
+
+  return {
+    ok: false,
+    status: result.data.status || 'FAILED',
+    errorType: 'SERVER_REJECTED',
+    message: result.data.message || 'Server menolak penyimpanan retribusi.'
+  };
 }
 
-export async function simpanTransMasuk(form: Record<string, any>): Promise<{ status: string; message?: string }> {
-  const remote = await requestGas<{ status?: string; message?: string }>('simpanTransMasuk', { form }, 'POST');
-  if (remote && remote.status) return { status: remote.status, message: remote.message };
-  throw new Error('Gagal menyimpan transaksi masuk ke server.');
+export async function simpanTransMasuk(form: Record<string, any>): Promise<SaveTxResult> {
+  const result = await requestGasDetailed<{ status?: string; message?: string }>(
+    'simpanTransMasuk',
+    { form },
+    'POST',
+    25000
+  );
+  if (!result.data) {
+    return {
+      ok: false,
+      errorType: 'NETWORK_ERROR',
+      message: result.errorMessage || 'Gagal terhubung ke server saat menyimpan pemasukan.'
+    };
+  }
+  if (result.data.status === 'SUCCESS') {
+    return { ok: true, status: 'SUCCESS', message: result.data.message };
+  }
+  return {
+    ok: false,
+    status: result.data.status || 'FAILED',
+    errorType: 'SERVER_REJECTED',
+    message: result.data.message || 'Server menolak penyimpanan transaksi masuk.'
+  };
 }
 
-export async function simpanTransKeluar(form: Record<string, any>): Promise<{ status: string; message?: string }> {
-  const remote = await requestGas<{ status?: string; message?: string }>('simpanTransKeluar', { form }, 'POST');
-  if (remote && remote.status) return { status: remote.status, message: remote.message };
-  throw new Error('Gagal menyimpan transaksi keluar ke server.');
+export async function simpanTransKeluar(form: Record<string, any>): Promise<SaveTxResult> {
+  const result = await requestGasDetailed<{ status?: string; message?: string }>(
+    'simpanTransKeluar',
+    { form },
+    'POST',
+    25000
+  );
+  if (!result.data) {
+    return {
+      ok: false,
+      errorType: 'NETWORK_ERROR',
+      message: result.errorMessage || 'Gagal terhubung ke server saat menyimpan pengeluaran.'
+    };
+  }
+  if (result.data.status === 'SUCCESS') {
+    return { ok: true, status: 'SUCCESS', message: result.data.message };
+  }
+  return {
+    ok: false,
+    status: result.data.status || 'FAILED',
+    errorType: 'SERVER_REJECTED',
+    message: result.data.message || 'Server menolak penyimpanan transaksi keluar.'
+  };
 }
 
 export async function prosesTutupBuku(
   dataRekap: DashboardData,
   petugas: string,
   username: string
-): Promise<string> {
-  const remote = await requestGas<string | { message?: string }>(
+): Promise<{ message: string; waktuKunci: string; petugasKunci: string }> {
+  const result = await requestGasDetailed<
+    string | { status?: string; message?: string; alreadyLocked?: boolean; waktuKunci?: string; petugasKunci?: string }
+  >(
     'prosesTutupBuku',
     { dataRekap, petugas, username },
-    'POST'
+    'POST',
+    25000
   );
 
-  if (!remote) {
-    throw new Error('Gagal terhubung ke server untuk proses Tutup Buku.');
+  if (!result.data) {
+    throw new Error(result.errorMessage || 'Gagal terhubung ke server untuk proses Tutup Buku.');
+  }
+
+  if (typeof result.data === 'object' && result.data !== null) {
+    if (result.data.status === 'ERROR' || result.data.status === 'FAILED') {
+      throw new Error(result.data.message || 'Server menolak penyimpanan Tutup Buku ke RekapHarian.');
+    }
   }
 
   const now = new Date();
-  const timeStr = now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace('.', ':');
+  const fallbackTime = now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace('.', ':');
+  const waktuKunci =
+    (typeof result.data === 'object' && result.data?.waktuKunci) ? result.data.waktuKunci : fallbackTime;
+  const petugasKunci =
+    (typeof result.data === 'object' && result.data?.petugasKunci) ? result.data.petugasKunci : petugas;
 
   const lockedSnapshot: DashboardData = {
     ...dataRekap,
     isLocked: true,
     isHistorical: true,
     isToday: false,
-    waktuKunci: timeStr,
-    petugasKunci: petugas,
+    waktuKunci,
+    petugasKunci,
   };
   writeJsonCache(KEY_LAST_REKAP, lockedSnapshot);
 
-  return typeof remote === 'string' ? remote : (remote.message || 'Tutup Buku Berhasil!');
+  const message =
+    typeof result.data === 'string'
+      ? result.data
+      : (result.data.message || 'Tutup Buku Berhasil! Data telah disimpan ke RekapHarian.');
+
+  return { message, waktuKunci, petugasKunci };
 }
 
 export async function fetchAdminHistory(dateStr: string): Promise<AdminTransaction[]> {

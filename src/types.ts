@@ -190,6 +190,11 @@ export interface QueueItem {
   retry: number;
 }
 
+export interface FailedQueueItem extends QueueItem {
+  reason: string;
+  failedAt: string;
+}
+
 export interface KategoriList {
   pemasukan: string[];
   pengeluaran: string[];

@@ -21,6 +21,7 @@ export const InputLapakView: React.FC = () => {
   const [tanggalInput, setTanggalInput] = useState(new Date().toISOString().split('T')[0]);
   const [retribusiStr, setRetribusiStr] = useState('10000');
   const [listrikStr, setListrikStr] = useState('0');
+  const [formError, setFormError] = useState<string | null>(null);
 
   const idLapak = selectedLapakId || 'A001';
   const info = masterData?.lapak[idLapak];
@@ -67,14 +68,17 @@ export const InputLapakView: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (isVacant) {
-      return alert('Lapak sedang kosong. Isi atau tempatkan penyewa terlebih dahulu.');
+      setFormError('Lapak sedang kosong. Isi atau tempatkan penyewa terlebih dahulu.');
+      return;
     }
     const cleanRet = parseInt(retribusiStr.replace(/\D/g, '')) || 0;
     const cleanLis = parseInt(listrikStr.replace(/\D/g, '')) || 0;
 
     if (!cleanRet) {
-      return alert("Nominal Retribusi Wajib Diisi!");
+      setFormError('Nominal Retribusi wajib diisi.');
+      return;
     }
 
     const form = {
@@ -91,7 +95,7 @@ export const InputLapakView: React.FC = () => {
 
     addToQueue('RETRIBUSI', form);
 
-    showSuccess('Retribusi Disimpan (Antrian)!', () => {
+    showSuccess('Retribusi Tersimpan & Mengirim...', () => {
       if (returnToAbsensiFlag) {
         setReturnToAbsensiFlag(false);
         switchView('viewAbsensi');
@@ -379,6 +383,18 @@ export const InputLapakView: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 flex items-start gap-2.5 text-left"
+              >
+                <i className="fas fa-circle-exclamation text-rose-600 text-sm mt-0.5 shrink-0"></i>
+                <p className="text-xs font-semibold text-rose-800 leading-relaxed">
+                  {formError}
+                </p>
+              </div>
+            )}
 
             <button
               type="submit"

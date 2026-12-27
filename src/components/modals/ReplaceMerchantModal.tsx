@@ -50,7 +50,7 @@ export const ReplaceMerchantModal: React.FC = () => {
 
   // Form Pedagang Baru
   const [nama, setNama] = useState('');
-  const [warga, setWarga] = useState('Pedagang Pasar');
+  const [warga, setWarga] = useState('Non Warga TPR');
   const [kategori, setKategori] = useState('Kuliner');
   const [jenis, setJenis] = useState('');
   const [wa, setWa] = useState('');
@@ -88,7 +88,7 @@ export const ReplaceMerchantModal: React.FC = () => {
     setScope('SINGLE');
     setVacateReason('');
     setNama('');
-    setWarga('Pedagang Pasar');
+    setWarga('Non Warga TPR');
     setKategori('Kuliner');
     setJenis('');
     setWa('');
