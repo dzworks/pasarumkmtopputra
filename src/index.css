@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@keyframes scanLaser {
+  0% {
+    top: 10%;
+    opacity: 0.85;
+  }
+  50% {
+    top: 90%;
+    opacity: 1;
+  }
+  100% {
+    top: 10%;
+    opacity: 0.85;
+  }
+}
+
+.animate-scan-laser {
+  animation: scanLaser 2.6s ease-in-out infinite;
+}
+
+#reader {
+  width: 100% !important;
+  height: 100% !important;
+  border: none !important;
+}
+
+#reader video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+}
+
+#reader #qr-shaded-region {
+  display: none !important;
+}

@@ -1,0 +1,70 @@
+<style>
+  .hidden { display: none; }
+  #reader { color: white !important; }
+  #reader a { color: #60a5fa !important; }
+  #html5-qrcode-button-camera-permission {
+    background-color: #2563eb; color: white;
+    padding: 8px 16px; border-radius: 6px;
+    border: none; margin-top: 10px;
+  }
+  .chip-btn { transition: all 0.2s; }
+  .chip-btn:active { transform: scale(0.95); background-color: #d1d5db; }
+  
+  /* MODIFIED: Added color property to ensure text is visible on disabled buttons */
+  input:disabled, button:disabled, select:disabled { opacity: 0.6; cursor: not-allowed; background-color: #e5e7eb; color: #6b7280; }
+
+  #loadingOverlay { z-index: 50; }
+  #successModal { z-index: 60; transition: opacity 0.3s ease-out; opacity: 0; pointer-events: none; }
+  #successModal.show { opacity: 1; pointer-events: auto; }
+  #successModal .modal-content { transition: transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275); transform: scale(0.8); }
+  #successModal.show .modal-content { transform: scale(1); }
+  
+  .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.75rem; }
+  th, td { padding: 8px; text-align: center; border-bottom: 1px solid #f3f4f6; white-space: nowrap; }
+  th { background-color: #f9fafb; font-weight: 600; color: #4b5563; }
+  .col-sticky { position: sticky; left: 0; background-color: white; z-index: 10; border-right: 1px solid #e5e7eb; }
+  th.col-sticky { background-color: #f9fafb; z-index: 20; }
+  
+  /* MODIFIED: Indikator pindah ke kanan aman (sebelah kiri tombol logout) */
+  #syncIndicator {
+    position: fixed; 
+    top: 20px; 
+    right: 120px; 
+    z-index: 100;
+    background: white; 
+    padding: 4px 10px; 
+    border-radius: 20px;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+    display: flex; align-items: center; gap: 6px;
+    font-size: 10px; font-weight: bold;
+    transition: all 0.3s ease;
+  }
+  .sync-green { color: #10b981; border: 1px solid #d1fae5; }
+  .sync-yellow { color: #f59e0b; border: 1px solid #fef3c7; }
+  .sync-red { color: #ef4444; border: 1px solid #fee2e2; }
+
+  /* Admin Modal Style */
+  #editModal { z-index: 70; }
+  #deleteModal { z-index: 80; }
+  #changeNameModal { z-index: 80; } 
+  #statsModal { z-index: 90; }
+  /* NEW: Edit Merchant Modal Z-Index (Highest) */
+  #editMerchantModal { z-index: 100; }
+
+  /* Progress Bar Style */
+  .progress-bar-container {
+      width: 100%;
+      background-color: #f3f4f6;
+      border-radius: 9999px;
+      height: 8px;
+      overflow: hidden;
+      margin-top: 10px;
+  }
+  .progress-bar-fill {
+      height: 100%;
+      background-color: #2563eb;
+      width: 0%;
+      transition: width 0.5s ease;
+  }
+</style>

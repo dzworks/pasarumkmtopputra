@@ -1,0 +1,1274 @@
+<script>
+  let currentUser = ""; let currentUsername = ""; let currentUserIsAdmin = false;
+  let html5QrcodeScanner = null; let rekapData = null; let currentLinkedLapak = [];
+  let cachedKategori = null; let cachedLapakList = null; let isDataLoaded = false;
+  window.MASTER_DATA = null; // Client-Side Database
+  // NEW: ADMIN STATE (For Optimistic UI)
+  let adminTransactionList = [];
+  // NEW: Charts Instance
+  let chartWargaInstance = null;
+  let chartJenisInstance = null;
+  let chartSuratInstance = null; // NEW: Chart Instance untuk Surat
+
+  // --- ANTRIAN LOKAL (LOCAL QUEUE) ---
+  let pendingQueue = JSON.parse(localStorage.getItem('pasarmarket_queue')) || [];
+  let isSyncing = false; // FLAG PENGUNCI FRONTEND
+  let returnToAbsensi = false; // FLAG NAVIGASI BALIK KE ABSENSI
+
+  // --- WORKER SYSTEM ---
+  setInterval(processQueue, 5000); 
+
+  function saveQueue() { localStorage.setItem('pasarmarket_queue', JSON.stringify(pendingQueue)); updateSyncIcon(); }
+  function updateSyncIcon() {
+    const icon = document.getElementById('syncIndicator'); const text = document.getElementById('syncText');
+    if (!navigator.onLine) { icon.className = "fixed top-5 right-[120px] z-100 px-3 py-1 rounded-full flex items-center gap-2 text-[10px] font-bold sync-red"; icon.innerHTML = '<i class="fas fa-wifi-slash"></i><span>Offline</span>'; icon.classList.remove('hidden'); } 
+    else if (pendingQueue.length > 0) { icon.className = "fixed top-5 right-[120px] z-100 px-3 py-1 rounded-full flex items-center gap-2 text-[10px] font-bold sync-yellow"; icon.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i><span>Sync... (' + pendingQueue.length + ')</span>'; icon.classList.remove('hidden'); } 
+    else { icon.className = "fixed top-5 right-[120px] z-100 px-3 py-1 rounded-full flex items-center gap-2 text-[10px] font-bold sync-green"; icon.innerHTML = '<i class="fas fa-check-circle"></i><span>Aman</span>'; setTimeout(() => { if(pendingQueue.length === 0) icon.classList.add('hidden'); }, 3000); }
+  }
+  window.addEventListener('online', updateSyncIcon); window.addEventListener('offline', updateSyncIcon);
+
+  function addToQueue(type, data) { pendingQueue.push({ type: type, data: data, id: Date.now(), retry: 0 }); saveQueue(); updateSyncIcon(); }
+  
+  function processQueue() {
+    if (!navigator.onLine || pendingQueue.length === 0) return;
+    if (isSyncing) return;
+
+    isSyncing = true;
+    const item = pendingQueue[0]; 
+    
+    const onSuccess = () => { 
+      isSyncing = false;
+      pendingQueue.shift(); 
+      saveQueue(); 
+      console.log("Item processed:", item.type); 
+    };
+    
+    const onFailure = (err) => { 
+      isSyncing = false;
+      console.error("Sync failed:", err); 
+      item.retry++; 
+      if (item.retry > 3) { pendingQueue.shift(); pendingQueue.push(item); } 
+      saveQueue(); 
+    };
+
+    if (item.type === 'RETRIBUSI') { google.script.run.withSuccessHandler(onSuccess).withFailureHandler(onFailure).simpanRetribusi(item.data); } 
+    else if (item.type === 'MASUK') { google.script.run.withSuccessHandler(onSuccess).withFailureHandler(onFailure).simpanTransMasuk(item.data); } 
+    else if (item.type === 'KELUAR') { google.script.run.withSuccessHandler(onSuccess).withFailureHandler(onFailure).simpanTransKeluar(item.data); }
+  }
+
+  // --- FORMATTING UTILS ---
+  const formatRupiah = (num) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(num);
+  function formatRupiahTyping(el) { let val = el.value.replace(/\./g, '').replace(/\D/g, ''); if(val === '') { el.value = ''; return; } el.value = new Intl.NumberFormat('id-ID').format(val); }
+  function cleanNumber(val) { if (typeof val === 'string') { return parseInt(val.replace(/\./g, '').replace(/\D/g, '')) || 0; } return val || 0; }
+  function formatNumber(num) { return new Intl.NumberFormat('id-ID').format(num); }
+
+  // --- INITIALIZE ---
+  document.addEventListener('DOMContentLoaded', function() { 
+      loadPetugasList(); 
+      updateSyncIcon(); 
+      // Attempt load from localStorage first
+      const savedMaster = localStorage.getItem('MASTER_DATA');
+      if(savedMaster) {
+          window.MASTER_DATA = JSON.parse(savedMaster);
+      }
+      window.history.replaceState({ viewId: 'viewLogin' }, null, "");
+      
+      // Listener for Surat Toggle in Admin Modal
+      const surToggle = document.getElementById('emSurat');
+      const surLabel = document.getElementById('emSuratLabel');
+      if(surToggle && surLabel) {
+          surToggle.addEventListener('change', (e) => {
+              surLabel.innerText = e.target.checked ? "Ada" : "Tidak";
+          });
+      }
+  });
+  
+  // Handle Back Button (Popstate)
+  window.addEventListener('popstate', function(event) {
+      if (event.state && event.state.viewId) {
+          switchView(event.state.viewId, false);
+      } else {
+          if(currentUser) switchView('viewDashboard', false);
+          else switchView('viewLogin', false);
+      }
+  });
+
+  function loadPetugasList() { google.script.run.withSuccessHandler(list => { const datalist = document.getElementById('listPetugas'); let html = ''; if (list && list.length > 0) { list.forEach(nama => { html += `<option value="${nama}">`; }); } datalist.innerHTML = html; }).withFailureHandler(err => { console.error("Gagal memuat petugas: " + err); }).getDaftarPetugas(); }
+
+  // --- NAVIGATION ---
+  function switchView(viewId, pushState = true) {
+    const scanView = document.getElementById('viewScan');
+    if (!scanView.classList.contains('hidden') && viewId !== 'viewScan') {
+       if(html5QrcodeScanner) {
+          try { 
+              html5QrcodeScanner.stop().then(() => { html5QrcodeScanner.clear(); }).catch(err => console.log(err));
+          } catch(e) {}
+       }
+    }
+
+    const views = ['viewLogin', 'viewDashboard', 'viewScan', 'viewInputLapak', 'viewFormUmum', 'viewRekap', 'viewAbsensi', 'viewAdminPanel'];
+    views.forEach(id => { const el = document.getElementById(id); if(el) el.classList.add('hidden'); });
+    
+    let domId = viewId; 
+    if (viewId === 'viewInputUmum' || viewId === 'viewInputOp') { domId = 'viewFormUmum'; }
+    
+    const targetEl = document.getElementById(domId); 
+    if(targetEl) targetEl.classList.remove('hidden');
+
+    if (pushState) {
+        window.history.pushState({ viewId: viewId }, null, "#" + viewId);
+    }
+
+    if(viewId === 'viewScan') { startScanner(); loadDaftarLapak(); }
+    if(viewId === 'viewInputUmum') setupFormUmum('IN'); 
+    if(viewId === 'viewInputOp') setupFormUmum('OUT');
+    if(viewId === 'viewRekap') loadRekapData();
+    if(viewId === 'viewAbsensi') loadAbsensiData(); 
+    if(viewId === 'viewDashboard' && isDataLoaded) { loadDashboard(); }
+  }
+
+  // --- MODALS ---
+  function showSuccess(msg, callback) { const modal = document.getElementById('successModal'); const msgEl = document.getElementById('successMessage'); if(msgEl) msgEl.innerText = msg; modal.classList.remove('hidden'); void modal.offsetWidth; modal.classList.add('show'); window.successCallback = callback; setTimeout(() => { closeSuccessModal(); }, 1500); }
+  function closeSuccessModal() { const modal = document.getElementById('successModal'); modal.classList.remove('show'); setTimeout(() => { modal.classList.add('hidden'); if(window.successCallback) { window.successCallback(); window.successCallback = null; } }, 300); }
+  function showLoading(show) { const el = document.getElementById('loadingOverlay'); if (show) el.classList.remove('hidden'); else el.classList.add('hidden'); }
+
+  // --- LOGIN ---
+  function handleLogin(e) { 
+      e.preventDefault(); 
+      const u = document.getElementById('loginUser').value; 
+      const p = document.getElementById('loginPass').value; 
+      showLoading(true); 
+      google.script.run.withSuccessHandler(res => { 
+          showLoading(false); 
+          if(res.status === 'SUCCESS') { 
+              currentUser = res.nama; 
+              currentUsername = res.username; 
+              currentUserIsAdmin = res.isAdmin; 
+              document.getElementById('dashNamaUser').innerText = currentUser; 
+              const btnAdmin = document.getElementById('btnAdminTools');
+              if (currentUserIsAdmin) {
+                  btnAdmin.classList.remove('hidden');
+                  // SHOW NEW MENU BUTTONS FOR ADMIN
+                  document.getElementById('btnWaitingList').classList.remove('hidden');
+                  document.getElementById('btnNonActive').classList.remove('hidden');
+              } else {
+                  btnAdmin.classList.add('hidden');
+                  // HIDE NEW MENU BUTTONS FOR NON-ADMIN
+                  document.getElementById('btnWaitingList').classList.add('hidden');
+                  document.getElementById('btnNonActive').classList.add('hidden');
+              }
+              performInitialLoad(); 
+          } else { 
+              alert("Password Salah atau Petugas tidak ditemukan!"); 
+          } 
+      }).processLogin(u, p); 
+  }
+  
+  // MODIFIED: SPLIT FETCH LOGIC FOR PROGRESS BAR
+  async function performInitialLoad() { 
+      const modal = document.getElementById('dashboardLoadingModal'); 
+      const statusText = document.getElementById('loadingStatusText');
+      const progressBar = document.getElementById('progressBar');
+      const progressPercent = document.getElementById('progressPercent');
+
+      modal.classList.remove('hidden'); 
+      
+      // Helper to update UI
+      const updateProgress = (pct, text) => {
+          progressBar.style.width = pct + '%';
+          progressPercent.innerText = pct + '%';
+          statusText.innerText = text;
+      };
+
+      updateProgress(5, "Menghubungkan ke server...");
+
+      try {
+          // STEP 1: Cek Status Pasar (Ringan)
+          updateProgress(20, "Memeriksa status pasar...");
+          const statusPasar = await promisifiedScriptCall('cekStatusPasar', currentUsername);
+          
+          if (!statusPasar.isOpen) { 
+              modal.classList.add('hidden'); 
+              document.getElementById('closedMessage').innerText = statusPasar.message; 
+              document.getElementById('closedModal').classList.remove('hidden'); 
+              return; 
+          }
+
+          // STEP 2: Get Dashboard Stats (Ringan)
+          updateProgress(40, "Mengambil data statistik...");
+          const dashboardData = await promisifiedScriptCall('getDashboardData');
+          updateDashboardUI(dashboardData);
+
+          // STEP 3: Get Master Data (Berat - Retry Logic)
+          updateProgress(60, "Mengunduh database lapak (Mohon tunggu)...");
+          // Retry logic handled by wrapper or manual loop
+          let masterData = null;
+          for(let i=1; i<=3; i++) {
+              try {
+                  masterData = await promisifiedScriptCall('getAllMasterData');
+                  break;
+              } catch(e) {
+                  if(i===3) throw e;
+                  updateProgress(60, `Gagal mengambil data lapak. Mencoba lagi (${i}/3)...`);
+                  await new Promise(r => setTimeout(r, 2000)); // wait 2s
+              }
+          }
+          
+          // Simpan Master Data
+          window.MASTER_DATA = masterData;
+          localStorage.setItem('MASTER_DATA', JSON.stringify(masterData));
+          cachedLapakList = Object.keys(masterData.lapak);
+
+          // STEP 4: Get Kategori (Ringan)
+          updateProgress(90, "Menyiapkan kategori...");
+          const kategoriData = await promisifiedScriptCall('getKategoriList');
+          cachedKategori = kategoriData;
+
+          // Done
+          updateProgress(100, "Siap digunakan!");
+          isDataLoaded = true; 
+          
+          setTimeout(() => { 
+              modal.classList.add('hidden'); 
+              switchView('viewDashboard'); 
+          }, 500);
+
+      } catch (error) {
+          console.error(error);
+          alert("Gagal memuat data: " + error.message + ". Silakan refresh aplikasi.");
+          // Reset UI slightly
+          updateProgress(0, "Terjadi kesalahan. Coba refresh.");
+      }
+  }
+
+  // Helper to wrap google.script.run in a Promise
+  function promisifiedScriptCall(functionName, ...args) {
+      return new Promise((resolve, reject) => {
+          google.script.run
+              .withSuccessHandler(resolve)
+              .withFailureHandler(reject)
+              [functionName](...args);
+      });
+  }
+
+  function resetDashboardChecklist() { /* Deprecated but kept to avoid errors if called */ }
+  function updateChecklist(step, status) { /* Deprecated */ }
+  
+  function doLogout() { document.getElementById('logoutModal').classList.remove('hidden'); }
+  function confirmLogout() { currentUser = ""; currentUsername = ""; currentUserIsAdmin = false; isDataLoaded = false; cachedKategori = null; cachedLapakList = null; window.MASTER_DATA = null; localStorage.removeItem('MASTER_DATA'); document.getElementById('loginUser').value = ""; document.getElementById('loginPass').value = ""; document.getElementById('logoutModal').classList.add('hidden'); document.getElementById('closedModal').classList.add('hidden'); switchView('viewLogin'); }
+  function cancelLogout() { document.getElementById('logoutModal').classList.add('hidden'); }
+
+  // --- DASHBOARD ---
+  function loadDashboard() { google.script.run.withSuccessHandler(data => { updateDashboardUI(data); }).getDashboardData(); }
+  function updateDashboardUI(data) { document.getElementById('dashSaldo').innerText = formatRupiah(data.saldo); document.getElementById('dashMasuk').innerText = formatRupiah(data.masuk); document.getElementById('dashKeluar').innerText = formatRupiah(data.keluar); rekapData = data; const container = document.getElementById('recentTransContainer'); if (container) { container.innerHTML = ""; if (data.history && data.history.length > 0) { data.history.forEach(item => { const isIn = item.type === 'IN'; const colorClass = isIn ? 'text-green-600' : 'text-red-600'; const bgClass = isIn ? 'bg-green-100' : 'bg-red-100'; const iconClass = isIn ? 'fa-arrow-down' : 'fa-arrow-up'; const sign = isIn ? '+' : '-'; const html = `<div class="bg-white p-3 rounded-xl shadow-sm border border-gray-100 flex justify-between items-center"><div class="flex items-center overflow-hidden"><div class="${bgClass} w-8 h-8 rounded-full flex items-center justify-center mr-3 flex-shrink-0"><i class="fas ${iconClass} ${colorClass} text-xs"></i></div><div class="min-w-0"><p class="font-medium text-xs text-gray-700 truncate pr-2">${item.ket}</p><p class="text-[10px] text-gray-400">${item.time}</p></div></div><span class="font-bold text-xs ${colorClass} flex-shrink-0">${sign}${formatRupiah(item.nom)}</span></div>`; container.insertAdjacentHTML('beforeend', html); }); } else { container.innerHTML = '<p class="text-xs text-gray-400 text-center italic py-4">Belum ada transaksi hari ini</p>'; } } }
+
+  // --- SCANNER ---
+  function startScanner() { 
+      // Reset flag ketika mulai scanner baru
+      returnToAbsensi = false;
+      
+      document.getElementById('reader').innerHTML = ""; 
+      if(html5QrcodeScanner) { } 
+      else { html5QrcodeScanner = new Html5Qrcode("reader"); } 
+      const config = { fps: 20, qrbox: { width: 250, height: 250 } }; 
+      html5QrcodeScanner.start({ facingMode: "environment" }, config, onScanSuccess).catch(err => { console.log("Error starting camera: ", err); }); 
+  }
+  
+  function stopScanAndBack() { if(html5QrcodeScanner) { html5QrcodeScanner.stop().then(() => { html5QrcodeScanner.clear(); switchView('viewDashboard'); }).catch(err => { console.error("Stop failed", err); switchView('viewDashboard'); }); } else { switchView('viewDashboard'); } }
+  
+  function loadDaftarLapak() { 
+      if (window.MASTER_DATA && window.MASTER_DATA.lapak) { 
+          populateLapakList(Object.keys(window.MASTER_DATA.lapak)); 
+      } else {
+          // Fallback if somehow missing
+          google.script.run.withSuccessHandler(list => { populateLapakList(list); }).getDaftarIDLapak(); 
+      }
+  }
+  
+  function populateLapakList(list) { const datalist = document.getElementById('listLapak'); datalist.innerHTML = ""; list.forEach(id => { const opt = document.createElement('option'); opt.value = id; datalist.appendChild(opt); }); }
+  function submitManualScan() { const val = document.getElementById('inputManualID').value; if(!val) return alert('Silakan pilih atau ketik ID Lapak'); onScanSuccess(val); }
+  function onScanSuccess(decodedText, decodedResult) { if(html5QrcodeScanner) { html5QrcodeScanner.stop().then(() => { html5QrcodeScanner.clear(); processScanResult(decodedText); }).catch(err => { console.error("Stop failed", err); processScanResult(decodedText); }); } else { processScanResult(decodedText); } }
+  
+  // NEW: Fungsi khusus untuk input dari menu Absensi
+  function handleInputFromAbsensi(id) {
+      returnToAbsensi = true; // Set flag agar nanti kembali ke Absensi
+      processScanResult(id);
+  }
+
+  // MODIFIED: CLIENT-SIDE PROCESSING
+  function processScanResult(decodedText) { 
+      if (!window.MASTER_DATA || !window.MASTER_DATA.lapak) {
+          alert("Data belum siap. Silakan refresh aplikasi.");
+          return;
+      }
+
+      const info = window.MASTER_DATA.lapak[decodedText];
+
+      // --- LOGIKA BARU: HANDLE DATA KOSONG / BELUM TERDAFTAR ---
+      // Jika data tidak ada (info undefined) ATAU nama kosong/placeholder
+      if (!info || !info.nama || info.nama === "-" || info.nama.trim() === "") {
+          // 1. Tampilan Placeholder di #viewInputLapak
+          currentLinkedLapak = [decodedText]; // Hanya ID ini
+          document.getElementById('scanIDLapak').innerText = decodedText;
+          document.getElementById('scanNamaPenyewa').value = "Belum Terdaftar";
+          document.getElementById('scanJenis').innerText = "-";
+          
+          // Badge Status
+          const statusEl = document.getElementById('scanStatus');
+          statusEl.innerText = "DATA KOSONG / BARU";
+          statusEl.className = "absolute top-4 right-4 bg-gray-500 text-white px-3 py-1 rounded-full text-[10px] font-bold border border-gray-400 shadow-sm";
+
+          // Chips Metadata
+          document.getElementById('scanJoinDate').innerHTML = `<i class="fas fa-calendar-alt mr-1"></i> -`;
+          document.getElementById('scanWarga').innerText = "-";
+          document.getElementById('scanWarga').className = "text-[10px] bg-gray-100 text-gray-500 px-2 py-1 rounded-md border border-gray-200 font-bold";
+          document.getElementById('scanSurat').innerHTML = '-';
+          document.getElementById('scanSurat').className = "text-[10px] bg-gray-100 text-gray-500 px-2 py-1 rounded-md border border-gray-200 font-bold";
+
+          // Disable Input Bayar
+          document.getElementById('scanRetribusi').disabled = true;
+          document.getElementById('scanListrik').disabled = true;
+          document.getElementById('btnSubmitRetribusi').disabled = true;
+          document.getElementById('scanRetribusi').value = "";
+          document.getElementById('scanListrik').value = "";
+          document.getElementById('scanGroupInfo').innerText = "";
+          document.getElementById('lblRetribusiHint').innerText = "";
+          document.getElementById('lblListrikHint').innerText = "";
+          document.getElementById('scanHistoryContainer').innerHTML = "<p class='text-[10px] text-gray-400 italic text-center w-full'>Data baru, belum ada riwayat.</p>";
+
+          // Tampilkan View
+          switchView('viewInputLapak');
+
+          // 2. AUTO-OPEN MODAL EDIT (Kirim ID manual)
+          setTimeout(() => {
+              openEditMerchantModal(decodedText);
+          }, 300); // Delay sedikit agar transisi view selesai
+          return;
+      }
+      // -----------------------------------------------------------
+
+      
+      // CHECK PAYMENT STATUS (LOCAL)
+      let alreadyPaid = false;
+      // Check self and all family members
+      const family = info.linkedLapak || [info.id];
+      for (let i = 0; i < family.length; i++) {
+          if (window.MASTER_DATA.paid[family[i]]) {
+              alreadyPaid = true;
+              break;
+          }
+      }
+
+      currentLinkedLapak = family; 
+      document.getElementById('scanIDLapak').innerText = info.id; 
+      document.getElementById('scanNamaPenyewa').value = info.nama; 
+      document.getElementById('scanJenis').innerText = info.jenis; 
+      
+      // NEW: Show Admin Edit Button if admin
+      const btnEdit = document.getElementById('btnEditMerchant');
+      if (btnEdit) {
+          if (currentUserIsAdmin) btnEdit.classList.remove('hidden');
+          else btnEdit.classList.add('hidden');
+      }
+
+      const statusEl = document.getElementById('scanStatus'); 
+      const inpRet = document.getElementById('scanRetribusi'); 
+      const inpLis = document.getElementById('scanListrik'); 
+      const btnSub = document.getElementById('btnSubmitRetribusi'); 
+      
+      // MODIFIED: Set default date to today
+      const todayISO = new Date().toISOString().split('T')[0];
+      document.getElementById('scanTanggalInput').value = todayISO;
+
+      if (alreadyPaid) { 
+          statusEl.innerText = "SUDAH BAYAR HARI INI"; 
+          statusEl.className = "absolute top-4 right-4 bg-red-500 text-white px-3 py-1 rounded-full text-[10px] font-bold border border-red-400 shadow-sm"; 
+          inpRet.disabled = true; inpLis.disabled = true; btnSub.disabled = true; 
+          inpRet.value = ""; inpRet.placeholder = "Lunas"; 
+          inpLis.value = ""; inpLis.placeholder = "Lunas"; 
+      } else { 
+          statusEl.innerText = info.status; 
+          statusEl.className = "absolute top-4 right-4 bg-green-400 text-white px-3 py-1 rounded-full text-[10px] font-bold border border-green-300 shadow-sm"; 
+          inpRet.disabled = false; inpLis.disabled = false; btnSub.disabled = false; 
+          
+          // MODIFIED: PRE-FILL NOMINAL FROM MASTER DATA
+          const jumlahLapak = (family.length > 0) ? family.length : 1; 
+          
+          // Check if there is a specific tariff in master data
+          if (info.tarifRetribusi > 0) {
+              inpRet.value = formatNumber(info.tarifRetribusi * jumlahLapak);
+          } else {
+              inpRet.placeholder = "0"; 
+              inpRet.value = formatNumber(jumlahLapak * 10000); // Default fallback
+          }
+
+          if (info.tarifListrik > 0) {
+              inpLis.value = formatNumber(info.tarifListrik * jumlahLapak);
+          } else {
+              inpLis.placeholder = "0";
+              inpLis.value = "0"; // Default fallback
+          }
+      } 
+      
+      if (family.length > 1) { 
+          document.getElementById('scanGroupInfo').innerText = "🔗 " + family.length + " Lapak Terhubung"; 
+          document.getElementById('lblRetribusiHint').innerText = "(Total " + family.length + " Lapak)"; 
+          document.getElementById('lblListrikHint').innerText = "(Total " + family.length + " Lapak)"; 
+      } else { 
+          document.getElementById('scanGroupInfo').innerText = ""; 
+          document.getElementById('lblRetribusiHint').innerText = ""; 
+          document.getElementById('lblListrikHint').innerText = ""; 
+      } 
+      
+      const histContainer = document.getElementById('scanHistoryContainer'); 
+      histContainer.innerHTML = ""; 
+      
+      // History from local data
+      if(info.history) {
+          info.history.forEach((h) => { 
+              const color = h.status ? 'bg-green-100 text-green-600' : 'bg-red-100 text-red-600'; 
+              const icon = h.status ? '<i class="fas fa-check"></i>' : '<i class="fas fa-times"></i>'; 
+              histContainer.innerHTML += `<div class="text-center"><div class="w-8 h-8 rounded-full flex items-center justify-center ${color} text-sm mx-auto shadow-sm">${icon}</div><span class="text-[10px] text-gray-500 mt-1 block">${h.minggu ? '<small style="font-size:8px; display:block; line-height:1;">Mg '+h.minggu+' '+h.bulan+'</small>' : ''}${h.tgl}</span></div>`; 
+          }); 
+      }
+      
+      // --- NEW: UPDATE METADATA CHIPS ---
+      // 1. Format Join Date (M5-Nov25)
+      let dateDisplay = info.joinDateLabel || "-";
+      
+      document.getElementById('scanJoinDate').innerHTML = `<i class="fas fa-calendar-alt mr-1"></i> ${dateDisplay}`;
+      
+      // 2. Status Warga
+      const wargaEl = document.getElementById('scanWarga');
+      const wargaVal = info.warga || "Non Warga";
+      wargaEl.innerText = wargaVal;
+      const isWarga = (wargaVal.toLowerCase().indexOf("non") === -1 && wargaVal.toLowerCase().indexOf("warga") !== -1);
+      
+      wargaEl.className = isWarga
+          ? "text-[10px] bg-blue-50 text-blue-600 px-2 py-1 rounded-md border border-blue-100 font-bold"
+          : "text-[10px] bg-gray-100 text-gray-500 px-2 py-1 rounded-md border border-gray-200 font-bold";
+
+      // 3. Status Surat
+      const suratEl = document.getElementById('scanSurat');
+      const hasSurat = info.hasSurat === true;
+      
+      suratEl.innerHTML = hasSurat 
+          ? '<i class="fas fa-check-circle mr-1"></i>Ada Surat' 
+          : '<i class="fas fa-times-circle mr-1"></i>Tanpa Surat';
+          
+      suratEl.className = hasSurat 
+          ? "text-[10px] bg-green-50 text-green-600 px-2 py-1 rounded-md border border-green-100 font-bold"
+          : "text-[10px] bg-red-50 text-red-600 px-2 py-1 rounded-md border border-red-100 font-bold";
+
+      // FIXED: Gunakan switchView untuk memastikan view lama tertutup sempurna
+      switchView('viewInputLapak');
+  }
+
+  function addNominal(elementId, value) { const el = document.getElementById(elementId); if(el.disabled) return; const currentVal = cleanNumber(el.value); el.value = formatNumber(currentVal + value); }
+  
+  function submitRetribusi() { 
+      const valRetribusi = cleanNumber(document.getElementById('scanRetribusi').value); 
+      const valListrik = cleanNumber(document.getElementById('scanListrik').value); 
+      const idLapak = document.getElementById('scanIDLapak').innerText;
+      
+      // MODIFIED: Ambil tanggal input
+      const inputDate = document.getElementById('scanTanggalInput').value;
+
+      const form = { 
+          idLapak: idLapak, 
+          namaPenyewa: document.getElementById('scanNamaPenyewa').value, 
+          retribusi: valRetribusi, 
+          listrik: valListrik, 
+          petugas: currentUser, 
+          username: currentUsername, 
+          linkedLapak: currentLinkedLapak,
+          tanggalInput: inputDate // Send date to backend
+      }; 
+      
+      if(!form.retribusi) { alert('Nominal Retribusi Wajib Diisi!'); return; } 
+      
+      // CLIENT-SIDE UPDATE IMMEDIATELY
+      if (window.MASTER_DATA && window.MASTER_DATA.paid) {
+          form.linkedLapak.forEach(id => {
+              window.MASTER_DATA.paid[id] = true;
+          });
+          // Update storage
+          localStorage.setItem('MASTER_DATA', JSON.stringify(window.MASTER_DATA));
+      }
+
+      addToQueue('RETRIBUSI', form); 
+      
+      // MODIFIED: Cek flag returnToAbsensi
+      showSuccess('Retribusi Disimpan (Antrian)!', () => { 
+          if (returnToAbsensi) {
+              switchView('viewAbsensi'); // Kembali ke Absensi
+              returnToAbsensi = false; // Reset flag
+          } else {
+              switchView('viewScan'); // Kembali ke Scan (Default)
+          }
+      }); 
+  }
+
+  function setupFormUmum(type) { document.getElementById('formType').value = type; const header = document.getElementById('headerFormUmum'); const title = document.getElementById('titleFormUmum'); const select = document.getElementById('formKategori'); const divFoto = document.getElementById('divFoto'); document.getElementById('formKet').value = ""; document.getElementById('formNominal').value = ""; if(type === 'IN') { header.className = "bg-green-600 p-4 text-white flex items-center shadow-md"; title.innerText = "Pemasukan Umum"; document.getElementById('btnSaveFormUmum').className = "w-full bg-green-600 hover:bg-green-700 text-white py-3 rounded-lg font-bold text-lg mt-4 shadow-lg"; divFoto.classList.add('hidden'); } else { header.className = "bg-red-600 p-4 text-white flex items-center shadow-md"; title.innerText = "Catat Operasional"; document.getElementById('btnSaveFormUmum').className = "w-full bg-red-600 hover:bg-red-700 text-white py-3 rounded-lg font-bold text-lg mt-4 shadow-lg"; divFoto.classList.remove('hidden'); } if (cachedKategori) { populateKategori(cachedKategori, type); } else { select.innerHTML = "<option>Loading...</option>"; google.script.run.withSuccessHandler(data => { populateKategori(data, type); }).getKategoriList(); } }
+  function populateKategori(data, type) { const select = document.getElementById('formKategori'); let list = (type === 'IN') ? data.pemasukan : data.pengeluaran; let html = ""; if(list.length === 0) { html = "<option disabled>Belum ada kategori di Sheet</option>"; } else { list.forEach(k => html += `<option>${k}</option>`); } select.innerHTML = html; }
+  function submitFormUmum() { const type = document.getElementById('formType').value; const valNominal = cleanNumber(document.getElementById('formNominal').value); const form = { kategori: document.getElementById('formKategori').value, ket: document.getElementById('formKet').value || "-", nominal: valNominal, petugas: currentUser, username: currentUsername }; if(!form.nominal) { alert('Isi nominal!'); return; } if (type === 'IN') addToQueue('MASUK', form); else addToQueue('KELUAR', form); showSuccess('Data Disimpan (Antrian)!', () => { switchView('viewDashboard'); }); }
+  
+  // MODIFIED: loadAbsensiData with Accordion Logic
+  function loadAbsensiData() { 
+      showLoading(true); 
+      google.script.run.withSuccessHandler(data => { 
+          showLoading(false); 
+          const table = document.getElementById('absensiTable'); 
+          const listUnpaid = document.getElementById('listBelumBayar'); 
+          
+          // Header Table
+          // INSTRUKSI 2 & 3: Mitra Dagang dan kolom %
+          let headHtml = `<tr><th class="col-sticky text-left bg-gray-100">Mitra Dagang</th><th class="bg-gray-100">%</th><th class="bg-gray-100">Total</th>`; 
+          data.dates.forEach(d => {
+              headHtml += `<th class="bg-gray-100"><div style="line-height:1.2">Mg ${d.minggu} ${d.bulan}<br>${d.date}</div></th>`;
+          }); 
+          headHtml += `</tr>`; 
+          
+          // Body Table
+          let bodyHtml = ``; 
+          data.rows.forEach(r => { 
+              const idsDisplay = r.ids.join(", "); 
+              // INSTRUKSI 4 & 5 & 6:
+              const percentageDisplay = (r.percentage !== undefined && r.percentage !== null) ? Math.round(r.percentage) + "%" : "-";
+              
+              // NEW: Icon Surat Perjanjian
+              const iconSurat = r.hasSurat 
+                ? '<i class="fas fa-file-contract text-green-500 ml-1" title="Ada Surat Perjanjian"></i>' 
+                : '<i class="fas fa-file-excel text-red-300 ml-1" title="Belum Ada Surat"></i>';
+
+              bodyHtml += `<tr class="searchable-row" data-search="${r.name} ${idsDisplay}">
+                <td class="col-sticky text-left bg-white border-r align-middle">
+                  <div class="flex justify-between items-start">
+                      <div>
+                          <div class="font-bold text-gray-800 text-xs">
+                             ${r.name} ${iconSurat}
+                          </div>
+                          <div class="text-[10px] text-gray-400 font-normal leading-tight mt-0.5">
+                              ${idsDisplay} <span class="text-gray-300 mx-1">|</span> <span class="italic text-gray-500">${r.jenis}</span>
+                          </div>
+                      </div>
+                      <div class="flex gap-1 ml-2">
+                           <button onclick="contactPedagang('WA', '${r.ids[0]}', '${r.name}', 0)" class="text-green-500 hover:text-green-600 bg-green-50 hover:bg-green-100 p-1.5 rounded-md transition"><i class="fab fa-whatsapp text-xs"></i></button>
+                           <button onclick="contactPedagang('TELP', '${r.ids[0]}', '${r.name}', 0)" class="text-blue-500 hover:text-blue-600 bg-blue-50 hover:bg-blue-100 p-1.5 rounded-md transition"><i class="fas fa-phone text-xs"></i></button>
+                           <button onclick="openQrModal('${r.ids[0]}', '${r.name}')" class="text-gray-600 hover:text-gray-800 bg-gray-100 hover:bg-gray-200 p-1.5 rounded-md transition" title="Generate QR Code"><i class="fas fa-qrcode text-xs"></i></button>
+                      </div>
+                  </div>
+                </td>
+                <td class="font-bold text-gray-600 bg-gray-50 align-middle text-xs">${percentageDisplay}</td>
+                <td class="font-bold text-blue-600 bg-blue-50 align-middle">${r.total}</td>`; 
+              r.status.forEach(s => { 
+                  const icon = s === 1 ? '<i class="fas fa-check-circle text-green-500"></i>' : (s === -1 ? '<i class="fas fa-minus-circle text-gray-300"></i>' : '<i class="fas fa-times text-red-500"></i>'); 
+                  bodyHtml += `<td class="align-middle">${icon}</td>`; 
+              }); 
+              bodyHtml += `</tr>`; 
+          }); 
+          table.innerHTML = `<thead>${headHtml}</thead><tbody>${bodyHtml}</tbody>`; 
+          
+          // Unpaid List
+          let unpaidHtml = ''; 
+          if(data.unpaid && data.unpaid.length > 0) { 
+              data.unpaid.forEach(u => { 
+                  const idParts = u.id.split(',');
+                  const firstId = idParts[0].trim();
+                  let jenis = "-";
+                  if (window.MASTER_DATA && window.MASTER_DATA.lapak && window.MASTER_DATA.lapak[firstId]) {
+                      jenis = window.MASTER_DATA.lapak[firstId].jenis || "-";
+                  }
+                  unpaidHtml += `<li class="searchable-item px-3 py-2 border-b border-gray-100 last:border-0 hover:bg-gray-50" data-search="${u.name} ${u.id} ${jenis}">
+                    <div class="flex justify-between items-center w-full gap-2">
+                       <div class="flex-1 min-w-0">
+                          <span class="font-bold text-gray-700 text-sm block truncate">${u.name}</span>
+                          <div class="flex items-center gap-2 mt-0.5">
+                             <span class="text-[10px] bg-yellow-100 text-yellow-700 px-1.5 rounded truncate max-w-[80px]">${jenis}</span>
+                             <span class="text-[10px] text-gray-400 truncate font-mono">${u.id}</span>
+                          </div>
+                       </div>
+                       <button onclick="handleInputFromAbsensi('${firstId}')" class="bg-blue-600 text-white px-3 py-1.5 rounded-lg text-[10px] font-bold shadow hover:bg-blue-700 active:scale-95 transition">
+                          Input
+                       </button>
+                    </div>
+                  </li>`; 
+              }); 
+          } else { 
+              unpaidHtml = '<li class="text-center italic text-green-600 py-4 text-xs">Semua sudah membayar!</li>'; 
+          } 
+          listUnpaid.innerHTML = unpaidHtml; 
+
+          // --- ACCORDION LOGIC ---
+          // Warnings (Yellow)
+          document.getElementById('countWarning').innerText = data.warnings.length;
+          const listWarn = document.getElementById('listWarning');
+          let warnHtml = "";
+          if (data.warnings.length > 0) {
+              data.warnings.forEach(w => {
+                  let jenis = "-";
+                  let firstId = w.ids.split(',')[0].trim();
+                  if(window.MASTER_DATA && window.MASTER_DATA.lapak && window.MASTER_DATA.lapak[firstId]) {
+                      jenis = window.MASTER_DATA.lapak[firstId].jenis || "-";
+                  }
+                  warnHtml += `<li class="p-3 border-b border-yellow-100 last:border-0">
+                      <div class="flex justify-between items-start">
+                          <div>
+                              <div class="font-bold text-gray-800 text-sm">${w.name}</div>
+                              <div class="text-[11px] text-gray-600 mt-1">
+                                  <span class="font-mono bg-yellow-100/50 px-1 rounded">${w.ids}</span>
+                                  <span class="mx-1 text-gray-300">|</span>
+                                  <span class="italic text-gray-500">${jenis}</span>
+                              </div>
+                          </div>
+                          <div class="flex flex-col gap-1 items-end">
+                              <button onclick="contactPedagang('WA', '${firstId}', '${w.name}', ${w.days})" class="bg-green-500 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow hover:bg-green-600 flex items-center"><i class="fab fa-whatsapp mr-1"></i> WA</button>
+                              <button onclick="contactPedagang('TELP', '${firstId}', '${w.name}', ${w.days})" class="bg-blue-500 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow hover:bg-blue-600 flex items-center"><i class="fas fa-phone mr-1"></i> Telp</button>
+                          </div>
+                      </div>
+                  </li>`;
+              });
+          } else {
+              warnHtml = '<li class="p-3 text-center italic text-gray-400">Aman, tidak ada peringatan.</li>';
+          }
+          listWarn.innerHTML = warnHtml;
+
+          // Criticals (Red)
+          document.getElementById('countCritical').innerText = data.criticals.length;
+          const listCrit = document.getElementById('listCritical');
+          let critHtml = "";
+          if (data.criticals.length > 0) {
+              data.criticals.forEach(c => {
+                  let jenis = "-";
+                  let firstId = c.ids.split(',')[0].trim();
+                  if(window.MASTER_DATA && window.MASTER_DATA.lapak && window.MASTER_DATA.lapak[firstId]) {
+                      jenis = window.MASTER_DATA.lapak[firstId].jenis || "-";
+                  }
+                  critHtml += `<li class="p-3 border-b border-red-100 last:border-0">
+                      <div class="flex justify-between items-start mb-2">
+                          <div>
+                              <div class="font-bold text-gray-800 text-sm">${c.name}</div>
+                              <div class="text-[11px] text-gray-600 mt-1">
+                                  <span class="font-mono bg-red-100/50 px-1 rounded">${c.ids}</span>
+                                  <span class="mx-1 text-gray-300">|</span>
+                                  <span class="italic text-gray-500">${jenis}</span>
+                              </div>
+                          </div>
+                          <div class="flex flex-col gap-1 items-end">
+                              <button onclick="contactPedagang('WA', '${firstId}', '${c.name}', ${c.days})" class="bg-green-500 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow hover:bg-green-600 flex items-center"><i class="fab fa-whatsapp mr-1"></i> WA</button>
+                              <button onclick="contactPedagang('TELP', '${firstId}', '${c.name}', ${c.days})" class="bg-blue-500 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow hover:bg-blue-600 flex items-center"><i class="fas fa-phone mr-1"></i> Telp</button>
+                          </div>
+                      </div>
+                      <button onclick="openChangeNameModal('${c.idRef}', '${c.name}')" class="w-full bg-white border border-red-200 text-red-600 py-1.5 rounded-lg text-xs font-bold shadow-sm hover:bg-red-50 flex justify-center items-center transition"><i class="fas fa-user-edit mr-1.5"></i> Ganti Data Penyewa</button>
+                  </li>`;
+              });
+          } else {
+              critHtml = '<li class="p-3 text-center italic text-gray-400">Aman, tidak ada data kritis.</li>';
+          }
+          listCrit.innerHTML = critHtml;
+          
+      }).getAttendanceReport(); 
+  }
+
+  // NEW: Accordion Toggle
+  function toggleAccordion(id) {
+      const el = document.getElementById(id);
+      if (el.classList.contains('hidden')) {
+          el.classList.remove('hidden');
+      } else {
+          el.classList.add('hidden');
+      }
+  }
+
+  // NEW: Change Name Modal Logic
+  function openChangeNameModal(id, oldName) {
+      document.getElementById('cnIdLapak').value = id;
+      document.getElementById('cnDisplayId').innerText = id + " (" + oldName + ")";
+      document.getElementById('cnNewName').value = "";
+      document.getElementById('changeNameModal').classList.remove('hidden');
+  }
+
+  function submitChangeName() {
+      const id = document.getElementById('cnIdLapak').value;
+      const newName = document.getElementById('cnNewName').value;
+      if (!newName) return alert("Nama baru tidak boleh kosong");
+      if(!confirm("Yakin ingin mengganti nama penyewa? Data lama akan tertimpa.")) return;
+      showLoading(true);
+      document.getElementById('changeNameModal').classList.add('hidden');
+      google.script.run.withSuccessHandler(res => {
+          showLoading(false);
+          if(res === 'SUCCESS') {
+              showSuccess("Nama Penyewa Berhasil Diganti!", () => {
+                  performInitialLoad(); 
+              });
+          } else {
+              alert("Gagal: " + res);
+          }
+      }).updateTenantName(id, newName);
+  }
+
+  // NEW: Search Filter Function
+  function filterAbsensi() {
+      const input = document.getElementById('searchAbsensi');
+      const filter = input.value.toLowerCase();
+      const rows = document.querySelectorAll('.searchable-row');
+      rows.forEach(row => {
+          const text = row.getAttribute('data-search').toLowerCase();
+          row.style.display = text.includes(filter) ? '' : 'none';
+      });
+      const items = document.querySelectorAll('.searchable-item');
+      let hasVisible = false;
+      items.forEach(item => {
+          const text = item.getAttribute('data-search').toLowerCase();
+          if (text.includes(filter)) {
+              item.style.display = '';
+              hasVisible = true;
+          } else {
+              item.style.display = 'none';
+          }
+      });
+      const listContainer = document.getElementById('listBelumBayar');
+      const existingMsg = listContainer.querySelector('.empty-msg');
+      if(existingMsg) existingMsg.remove();
+      if (!hasVisible && items.length > 0) {
+           listContainer.insertAdjacentHTML('beforeend', '<li class="empty-msg text-center text-xs text-gray-400 italic py-4">Tidak ditemukan</li>');
+      }
+  }
+
+  // MODIFIED: loadRekapData reset button disabled
+  function loadRekapData() { 
+      const btn = document.getElementById('btnKunciData');
+      if(btn) btn.disabled = true;
+      showLoading(true); 
+      google.script.run.withSuccessHandler(data => { 
+          showLoading(false); 
+          rekapData = data; 
+          document.getElementById('rekapTanggal').innerText = data.tgl; 
+          document.getElementById('rekapMasuk').innerText = formatRupiah(data.masuk); 
+          document.getElementById('rekapKeluar').innerText = formatRupiah(data.keluar); 
+          document.getElementById('rekapSaldo').innerText = formatRupiah(data.saldo); 
+          const listMasuk = document.getElementById('listPemasukan'); 
+          let htmlMasuk = ''; 
+          if(data.details.jumlahLapak > 0) { htmlMasuk += `<div class="flex justify-between text-gray-600 italic bg-gray-50 p-1 rounded text-xs mb-1"><span>Stand Membayar</span><span class="font-bold">${data.details.jumlahLapak} Unit</span></div>`; } 
+          if(data.details.retribusiPokok > 0) { htmlMasuk += `<div class="flex justify-between text-gray-600"><span>Retribusi Lapak</span><span>${formatRupiah(data.details.retribusiPokok)}</span></div>`; } 
+          if(data.details.listrik > 0) { htmlMasuk += `<div class="flex justify-between text-gray-600"><span>Biaya Listrik</span><span>${formatRupiah(data.details.listrik)}</span></div>`; } 
+          for (const [cat, val] of Object.entries(data.details.masukLain)) { if(val > 0) { htmlMasuk += `<div class="flex justify-between text-gray-600"><span>${cat}</span><span>${formatRupiah(val)}</span></div>`; } } 
+          if(htmlMasuk === '') htmlMasuk = '<div class="text-gray-400 text-xs italic">Belum ada pemasukan</div>'; 
+          listMasuk.innerHTML = htmlMasuk; 
+          const listKeluar = document.getElementById('listPengeluaran'); 
+          let htmlKeluar = ''; 
+          if (data.details.keluarItems && data.details.keluarItems.length > 0) { const grouped = {}; data.details.keluarItems.forEach(x => { if (!grouped[x.kategori]) grouped[x.kategori] = []; grouped[x.kategori].push(x); }); for (const [cat, items] of Object.entries(grouped)) { htmlKeluar += `<div class="font-bold text-gray-700 mt-2 text-[11px] uppercase border-b border-gray-100 pb-1">${cat}</div>`; items.forEach(item => { htmlKeluar += `<div class="flex justify-between text-gray-500 pl-2 text-xs py-0.5"><span>${item.item}</span><span>${formatRupiah(item.nominal)}</span></div>`; }); } } else { htmlKeluar = '<div class="text-gray-400 text-xs italic">Belum ada pengeluaran</div>'; } 
+          listKeluar.innerHTML = htmlKeluar; 
+      }).getDashboardData(); 
+  }
+
+  // MODIFIED: copyRekapText enables button
+  function copyRekapText() { 
+      if(!rekapData) return alert("Data belum dimuat"); 
+      let text = `*LAPORAN KEUANGAN PASAR UMKM*\n`; 
+      text += `Tanggal: ${rekapData.tgl}\n\n`; 
+      text += `*PEMASUKAN*\n`; 
+      text += `- Stand Bayar: ${rekapData.details.jumlahLapak} Unit\n`; 
+      text += `- Retribusi: ${formatRupiah(rekapData.details.retribusiPokok)}\n`; 
+      text += `- Listrik: ${formatRupiah(rekapData.details.listrik)}\n`; 
+      for (const [cat, val] of Object.entries(rekapData.details.masukLain)) { if(val > 0) text += `- ${cat}: ${formatRupiah(val)}\n`; } 
+      text += `*Total Masuk: ${formatRupiah(rekapData.masuk)}*\n\n`; 
+      text += `*PENGELUARAN*\n`; 
+      if (rekapData.details.keluarItems && rekapData.details.keluarItems.length > 0) { const grouped = {}; rekapData.details.keluarItems.forEach(x => { if (!grouped[x.kategori]) grouped[x.kategori] = []; grouped[x.kategori].push(x); }); for (const [cat, items] of Object.entries(grouped)) { text += `\n_${cat}_\n`; items.forEach(item => { text += `- ${item.item}: ${formatRupiah(item.nominal)}\n`; }); } } else { text += `- (Nihil)\n`; } 
+      text += `\n*Total Keluar: ${formatRupiah(rekapData.keluar)}*\n\n`; 
+      text += `*SALDO BERSIH: ${formatRupiah(rekapData.saldo)}*\n\n`; 
+      text += `Petugas: ${currentUser}`; 
+      const el = document.createElement('textarea'); 
+      el.value = text; 
+      document.body.appendChild(el); 
+      el.select(); 
+      document.execCommand('copy'); 
+      document.body.removeChild(el); 
+      const btn = document.getElementById('btnKunciData');
+      if(btn) btn.disabled = false;
+      alert("Laporan berhasil disalin! Silakan paste di WhatsApp."); 
+  }
+
+  function submitTutupBuku() { if(pendingQueue.length > 0) return alert("Masih ada " + pendingQueue.length + " data dalam antrian pengiriman. Tunggu hingga indikator berwarna hijau."); if(!confirm('Apakah Anda yakin ingin Tutup Buku? Data hari ini akan dikunci.')) return; showLoading(true); google.script.run.withSuccessHandler(res => { showLoading(false); showSuccess(res, () => { switchView('viewDashboard'); }); }).prosesTutupBuku(rekapData, currentUser, currentUsername); }
+
+  function openAdminPanel() { switchView('viewAdminPanel'); const today = new Date().toISOString().split('T')[0]; document.getElementById('adminDateInput').value = today; loadAdminHistory(); }
+  function loadAdminHistory() { const dateVal = document.getElementById('adminDateInput').value; if(!dateVal) return; showLoading(true); google.script.run.withSuccessHandler(list => { showLoading(false); const container = document.getElementById('adminHistoryList'); container.innerHTML = ""; let totalMasuk = 0; let totalKeluar = 0; if (list.length === 0) { container.innerHTML = '<p class="text-center text-gray-400 text-xs italic mt-10">Tidak ada transaksi pada tanggal ini.</p>'; } else { list.forEach(item => { if (item.type === 'IN') totalMasuk += item.nom; if (item.type === 'OUT') totalKeluar += item.nom; const colorClass = item.type === 'IN' ? 'text-green-600' : 'text-red-600'; const iconClass = item.type === 'IN' ? 'fa-arrow-down' : 'fa-arrow-up'; const sign = item.type === 'IN' ? '+' : '-'; const html = `<div class="bg-white p-3 rounded-xl shadow-sm border border-gray-100 flex justify-between items-center mb-2"><div class="flex items-center overflow-hidden"><div class="bg-gray-100 w-8 h-8 rounded-full flex items-center justify-center mr-3 flex-shrink-0"><i class="fas ${iconClass} ${colorClass} text-xs"></i></div><div class="min-w-0"><p class="font-medium text-xs text-gray-700 truncate pr-2">${item.ket}</p><p class="text-[10px] text-gray-400">${item.time} • ${item.petugas}</p></div></div><div class="flex items-center gap-2"><span class="font-bold text-xs ${colorClass}">${sign}${formatRupiah(item.nom)}</span><button onclick='openEditModal(${JSON.stringify(item)})' class="bg-yellow-100 text-yellow-600 w-6 h-6 rounded flex items-center justify-center hover:bg-yellow-200"><i class="fas fa-pencil-alt text-[10px]"></i></button><button onclick='openDeleteModal(${JSON.stringify(item)})' class="bg-red-100 text-red-600 w-6 h-6 rounded flex items-center justify-center hover:bg-red-200 ml-1"><i class="fas fa-trash text-[10px]"></i></button></div></div>`; container.insertAdjacentHTML('beforeend', html); }); } document.getElementById('adminTotalMasuk').innerText = formatRupiah(totalMasuk); document.getElementById('adminTotalKeluar').innerText = formatRupiah(totalKeluar); }).getAdminTransactionHistory(dateVal); }
+  function openEditModal(item) { document.getElementById('editId').value = item.id; document.getElementById('editSheet').value = item.sheet; document.getElementById('editKet').value = item.ket; document.getElementById('editNominal').value = item.nom; document.getElementById('editModal').classList.remove('hidden'); 
+    
+    // NEW: Set Date
+    const currentDate = document.getElementById('adminDateInput').value;
+    document.getElementById('editDate').value = currentDate;
+  }
+  function closeEditModal() { document.getElementById('editModal').classList.add('hidden'); }
+  function submitEditTransaction() { const id = document.getElementById('editId').value; const sheetName = document.getElementById('editSheet').value; const newKet = document.getElementById('editKet').value; const newNominal = document.getElementById('editNominal').value; const newDate = document.getElementById('editDate').value; if (!newKet || !newNominal || !newDate) return alert("Data tidak boleh kosong"); const form = { id: id, sheetName: sheetName, newKet: newKet, newNominal: newNominal, newDate: newDate }; closeEditModal(); showLoading(true); google.script.run.withSuccessHandler(res => { showLoading(false); if(res === 'SUCCESS') { showSuccess("Data berhasil diperbarui!", () => { loadAdminHistory(); }); } else { alert("Gagal update: " + res); } }).updateTransactionData(form); }
+
+  // --- DELETE TRANSACTION ---
+  function openDeleteModal(item) {
+      document.getElementById('deleteId').value = item.id;
+      document.getElementById('deleteSheet').value = item.sheet;
+      document.getElementById('deleteModal').classList.remove('hidden');
+  }
+
+  function closeDeleteModal() {
+      document.getElementById('deleteModal').classList.add('hidden');
+  }
+
+  function submitDeleteTransaction() {
+      const id = document.getElementById('deleteId').value;
+      const sheetName = document.getElementById('deleteSheet').value;
+      closeDeleteModal();
+      showLoading(true);
+      const form = { id: id, sheetName: sheetName };
+      google.script.run.withSuccessHandler(res => {
+          showLoading(false);
+          if(res === 'SUCCESS') {
+              showSuccess("Transaksi berhasil dihapus!", () => {
+                  loadAdminHistory();
+              });
+          } else {
+              alert("Gagal menghapus: " + res);
+          }
+      }).deleteTransactionData(form);
+  }
+
+  // --- NEW: CONTACT PEDAGANG ---
+  function contactPedagang(type, id, name, days) {
+      showLoading(true);
+      google.script.run.withSuccessHandler(noHP => {
+          showLoading(false);
+          if (!noHP || noHP.trim() === "" || noHP === "-") {
+              alert("Nomor HP pedagang tidak tersedia di database.");
+              return;
+          }
+          let formattedHP = noHP.replace(/\D/g, ''); // Hapus non-angka
+          if (formattedHP.startsWith('0')) {
+              formattedHP = '62' + formattedHP.substring(1);
+          }
+          const dateOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
+          const todayFormatted = new Date().toLocaleDateString('id-ID', dateOptions);
+          let message = "";
+          if (days >= 3) {
+              message = `Assalamua'alikum bpk/ibu ${name}, seperti yang sudah kami peringatkan pekan lalu, bpk/ibu terdata per hari ini ${todayFormatted} sudah tidak hadir 3 kali berturut-turut, maka dengan itu kami anggap bpk/ibu ${name} sudah mengundurkan diri dan lapak akan dialihkan ke pedagang yang waiting list.
+
+terimakasih atas partisipasinya selama ini, mohon maaf apabila ada hal yang kurang berkenan
+
+TTD
+Pengelola Pasar UMKM DKM Al Ikhlas Top Putra`;
+          } else if (days > 0) {
+              message = `Assalamua'alikum bpk/ibu ${name}, di data kami bpk/ibu sudah tidak hadir 2 kali berturut-turut, dimohon agar bisa hadir di pekan berikutnya, karena sesuai aturan di surat perjanjian, *bpk/ibu akan kami anggap mengundurkan diri* apabila tidak hadir 3 kali berturut-turut dan lapak akan dialihkan ke pedagang yang waiting list, mohon maklum adanya.
+
+TTD
+Pengelola Pasar UMKM DKM Al Ikhlas Top Putra`;
+          } else {
+              message = `Assalamu'alaikum bpk/ibu ${name}, ini dari Pengelola Pasar UMKM.`;
+          }
+          if (type === 'WA') {
+              const url = `https://wa.me/${formattedHP}?text=${encodeURIComponent(message)}`;
+              window.open(url, '_blank');
+          } else {
+              window.open(`tel:${formattedHP}`);
+          }
+      }).getPedagangContact(id);
+  }
+
+  // --- NEW: STATS FUNCTIONS ---
+  function openStatsModal() {
+      if (!window.MASTER_DATA || !window.MASTER_DATA.lapak) {
+          alert("Data belum siap. Mohon tunggu loading selesai.");
+          return;
+      }
+      document.getElementById('statsModal').classList.remove('hidden');
+      renderCharts();
+  }
+
+  function closeStatsModal() {
+      document.getElementById('statsModal').classList.add('hidden');
+      if(chartWargaInstance) { chartWargaInstance.destroy(); chartWargaInstance = null; }
+      if(chartJenisInstance) { chartJenisInstance.destroy(); chartJenisInstance = null; }
+      if(chartSuratInstance) { chartSuratInstance.destroy(); chartSuratInstance = null; } // CLEAR NEW CHART
+  }
+
+  function renderCharts() {
+      const lapak = window.MASTER_DATA.lapak;
+      const wargaCounts = {};
+      const jenisCounts = {};
+      // NEW COUNTERS
+      let totalSuratAda = 0;
+      let totalSuratBelum = 0;
+
+      let totalWarga = 0;
+      let totalJenis = 0;
+      Object.values(lapak).forEach(item => {
+          const w = item.warga || "Tidak Diketahui";
+          wargaCounts[w] = (wargaCounts[w] || 0) + 1;
+          totalWarga++;
+          const j = item.kategori || "Lainnya"; 
+          jenisCounts[j] = (jenisCounts[j] || 0) + 1;
+          totalJenis++;
+          
+          // COUNT SURAT
+          if(item.hasSurat) {
+              totalSuratAda++;
+          } else {
+              totalSuratBelum++;
+          }
+      });
+      const createLabels = (counts, total) => {
+          return Object.keys(counts).map(key => {
+              const val = counts[key];
+              const pct = ((val / total) * 100).toFixed(1);
+              return `${key}: ${val} (${pct}%)`;
+          });
+      };
+      const wargaData = Object.values(wargaCounts);
+      const wargaLabels = createLabels(wargaCounts, totalWarga);
+      const wargaColors = ['#3b82f6', '#ef4444', '#f59e0b', '#10b981', '#6b7280'];
+      const jenisData = Object.values(jenisCounts);
+      const jenisLabels = createLabels(jenisCounts, totalJenis);
+      const jenisColors = jenisData.map((_, i) => `hsl(${(i * 360) / jenisData.length}, 70%, 50%)`);
+      
+      // CHART 1: WARGA
+      const ctxWarga = document.getElementById('chartWarga').getContext('2d');
+      if(chartWargaInstance) chartWargaInstance.destroy();
+      chartWargaInstance = new Chart(ctxWarga, {
+          type: 'doughnut',
+          data: {
+              labels: wargaLabels,
+              datasets: [{
+                  data: wargaData,
+                  backgroundColor: wargaColors,
+                  borderWidth: 1
+              }]
+          },
+          options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: {
+                  legend: { 
+                      position: 'right', 
+                      labels: { boxWidth: 12, font: { size: 10 } } 
+                  },
+                  tooltip: {
+                      callbacks: {
+                          label: function(context) {
+                              return context.label;
+                          }
+                      }
+                  }
+              }
+          }
+      });
+
+      // CHART 2: JENIS
+      const ctxJenis = document.getElementById('chartJenis').getContext('2d');
+      if(chartJenisInstance) chartJenisInstance.destroy();
+      chartJenisInstance = new Chart(ctxJenis, {
+          type: 'pie',
+          data: {
+              labels: jenisLabels,
+              datasets: [{
+                  data: jenisData,
+                  backgroundColor: jenisColors,
+                  borderWidth: 1
+              }]
+          },
+          options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: {
+                  legend: { 
+                      position: 'bottom', 
+                      labels: { boxWidth: 10, font: { size: 9 } } 
+                  },
+                  tooltip: {
+                      callbacks: {
+                          label: function(context) {
+                              return context.label;
+                          }
+                      }
+                  }
+              }
+          }
+      });
+
+      // NEW CHART 3: SURAT PERJANJIAN
+      const ctxSurat = document.getElementById('chartSurat').getContext('2d');
+      if(chartSuratInstance) chartSuratInstance.destroy();
+      
+      const totalSurat = totalSuratAda + totalSuratBelum;
+      const pctAda = totalSurat > 0 ? ((totalSuratAda/totalSurat)*100).toFixed(1) : 0;
+      const pctBelum = totalSurat > 0 ? ((totalSuratBelum/totalSurat)*100).toFixed(1) : 0;
+
+      chartSuratInstance = new Chart(ctxSurat, {
+          type: 'pie', // Atau 'doughnut'
+          data: {
+              labels: [`Sudah Ada: ${totalSuratAda} (${pctAda}%)`, `Belum Ada: ${totalSuratBelum} (${pctBelum}%)`],
+              datasets: [{
+                  data: [totalSuratAda, totalSuratBelum],
+                  backgroundColor: ['#10b981', '#ef4444'], // Green for Yes, Red for No
+                  borderWidth: 1
+              }]
+          },
+          options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: {
+                  legend: { 
+                      position: 'bottom', 
+                      labels: { boxWidth: 12, font: { size: 10 } } 
+                  }
+              }
+          }
+      });
+  }
+
+  // --- NEW: EDIT MERCHANT FUNCTIONS (OPTIMISTIC UI) ---
+  function openEditMerchantModal(manualId = null) {
+      // MODIFIED: Accept manualId parameter
+      const id = manualId || document.getElementById('scanIDLapak').innerText;
+      
+      // Reset logic: if it's manual ID (from NEW DATA), info might not exist or empty
+      let info = null;
+      if(window.MASTER_DATA && window.MASTER_DATA.lapak && window.MASTER_DATA.lapak[id]) {
+          info = window.MASTER_DATA.lapak[id];
+      }
+
+      // Default values for empty data
+      if (!info) {
+          info = {
+              nama: "",
+              warga: "-",
+              kategori: "-",
+              jenis: "",
+              hasSurat: false,
+              joinDate: "",
+              tarifRetribusi: 0,
+              tarifListrik: 0
+          };
+      }
+      
+      // 1. Fill Text Inputs
+      document.getElementById('emIdLapak').value = id;
+      document.getElementById('emNama').value = info.nama;
+      document.getElementById('emJenis').value = info.jenis;
+      document.getElementById('emKategori').value = info.kategori || "-";
+      document.getElementById('emJoinDate').value = info.joinDate; // already yyyy-MM-dd
+      
+      // WA fetch on demand or if we stored it? Currently fetch on demand. 
+      // For editing, let's fetch it quickly or leave blank if we want to save reads.
+      // Better: Fetch it now.
+      document.getElementById('emWA').value = "Loading...";
+      google.script.run.withSuccessHandler(num => {
+           document.getElementById('emWA').value = num === "-" ? "" : num;
+      }).getPedagangContact(id);
+
+      document.getElementById('emRetribusi').value = formatNumber(info.tarifRetribusi || 0);
+      document.getElementById('emListrik').value = formatNumber(info.tarifListrik || 0);
+
+      // 2. Toggle Switch
+      const surCheck = document.getElementById('emSurat');
+      const surLabel = document.getElementById('emSuratLabel');
+      surCheck.checked = info.hasSurat;
+      surLabel.innerText = info.hasSurat ? "Ada" : "Tidak";
+
+      // 3. Populate Warga Dropdown (Fixed List)
+      const wargaSelect = document.getElementById('emWarga');
+      const wargaOptions = [
+          "Non Warga TPR",
+          "Warga Blok B",
+          "Warga Blok C",
+          "Warga Blok D",
+          "Warga Blok F",
+          "Warga Blok G",
+          "Warga Blok I",
+          "Warga Blok J"
+      ];
+      
+      let html = '<option value="-">-- Pilih --</option>';
+      wargaOptions.forEach(w => {
+          const sel = (w === info.warga) ? 'selected' : '';
+          html += `<option value="${w}" ${sel}>${w}</option>`;
+      });
+      // Fallback if existing data has value not in list
+      if (info.warga && !wargaOptions.includes(info.warga) && info.warga !== "-") {
+           html += `<option value="${info.warga}" selected>${info.warga} (Lainnya)</option>`;
+      }
+      wargaSelect.innerHTML = html;
+
+      document.getElementById('editMerchantModal').classList.remove('hidden');
+  }
+
+  function submitMerchantEdit() {
+      const id = document.getElementById('emIdLapak').value;
+      const newNama = document.getElementById('emNama').value;
+      const newWarga = document.getElementById('emWarga').value;
+      const newKategori = document.getElementById('emKategori').value;
+      const newJenis = document.getElementById('emJenis').value;
+      const newSurat = document.getElementById('emSurat').checked;
+      const newJoinDate = document.getElementById('emJoinDate').value;
+      const newWA = document.getElementById('emWA').value;
+      const newRet = cleanNumber(document.getElementById('emRetribusi').value);
+      const newLis = cleanNumber(document.getElementById('emListrik').value);
+
+      // --- VALIDASI KETAT (MODIFIED) ---
+      if(!newNama || newNama.trim() === "") return alert("Nama Penyewa wajib diisi!");
+      if(!newWarga || newWarga === '-') return alert("Status Warga wajib dipilih!");
+      if(!newKategori || newKategori === '-') return alert("Kategori Dagangan wajib dipilih!");
+      if(!newJenis || newJenis.trim() === "") return alert("Detail Jenis Dagangan wajib diisi!");
+      if(!newJoinDate) return alert("Tanggal Bergabung wajib diisi!");
+      // ---------------------------------
+
+      // 1. UPDATE LOCAL MASTER DATA (Optimistic)
+      // Check if ID exists, if not create new entry placeholder
+      if(!window.MASTER_DATA.lapak[id]) {
+          window.MASTER_DATA.lapak[id] = {};
+      }
+      const info = window.MASTER_DATA.lapak[id];
+      info.id = id; // Ensure ID set
+      info.nama = newNama;
+      info.warga = newWarga;
+      info.kategori = newKategori;
+      info.jenis = newJenis;
+      info.hasSurat = newSurat;
+      info.joinDate = newJoinDate;
+      info.tarifRetribusi = newRet;
+      info.tarifListrik = newLis;
+      
+      // Update label Join Date manual roughly
+      // (Format M... tidak bisa digenerate client side tanpa metadata server, pakai raw dulu)
+      info.joinDateLabel = newJoinDate; 
+
+      // 2. REFRESH UI
+      processScanResult(id);
+
+      // 3. CLOSE MODAL
+      document.getElementById('editMerchantModal').classList.add('hidden');
+
+      // 4. SEND TO BACKEND (Background)
+      const form = {
+          id: id,
+          nama: newNama,
+          warga: newWarga,
+          kategori: newKategori,
+          jenis: newJenis,
+          surat: newSurat,
+          joinDate: newJoinDate,
+          wa: newWA,
+          retribusi: newRet,
+          listrik: newLis
+      };
+
+      google.script.run.withSuccessHandler(() => {
+          console.log("Data Merchant Updated Successfully");
+      }).withFailureHandler(err => {
+          alert("Gagal update data di server: " + err);
+      }).updateMerchantData(form);
+  }
+
+  // --- NEW: QR CODE FUNCTIONS ---
+  // MODIFIED: Accept 3 arguments now
+  function openQrModal(id, name, status) {
+      if(!id) return;
+      document.getElementById('qrModal').classList.remove('hidden');
+      
+      // Set Text (Hanya untuk display modal, bukan untuk canvas download)
+      document.getElementById('qrLapakName').innerText = name;
+      document.getElementById('qrLapakId').innerText = id;
+      
+      // Simpan data lengkap di atribut modal untuk dipakai fungsi download
+      const modal = document.getElementById('qrModal');
+      modal.setAttribute('data-id', id);
+      modal.setAttribute('data-name', name);
+      modal.setAttribute('data-status', status || "-");
+
+      const img = document.getElementById('qrImage');
+      img.src = "";
+      
+      // Generate QR Code URL via QuickChart
+      // Perhatikan penggunaan crossorigin="anonymous" di HTML agar canvas tidak tainted
+      const qrUrl = `https://quickchart.io/qr?text=${encodeURIComponent(id)}&size=300&margin=1&ecLevel=H`;
+      
+      // Enable CORS for this image so canvas can export it
+      img.crossOrigin = "Anonymous"; 
+      img.src = qrUrl;
+  }
+
+  function closeQrModal() {
+      document.getElementById('qrModal').classList.add('hidden');
+  }
+
+  // --- REWRITTEN: DOWNLOAD FUNCTION WITH CANVAS ---
+  function downloadQr() {
+      const modal = document.getElementById('qrModal');
+      const id = modal.getAttribute('data-id');
+      const name = modal.getAttribute('data-name');
+      const status = modal.getAttribute('data-status');
+      
+      const img = document.getElementById('qrImage');
+
+      // 1. Buat Canvas Virtual
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+
+      // 2. Tentukan Ukuran Kartu (Misal 600x900 pixel)
+      const cardWidth = 600;
+      const cardHeight = 900;
+      canvas.width = cardWidth;
+      canvas.height = cardHeight;
+
+      // 3. Gambar Background Putih
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, cardWidth, cardHeight);
+
+      // 4. Tambah Border/List Biru di atas
+      ctx.fillStyle = "#2563eb"; // Tailwind Blue-600
+      ctx.fillRect(0, 0, cardWidth, 30);
+
+      // 5. Gambar QR Code (Tengah Atas)
+      // Ukuran QR di canvas: 540x540 (90% lebar kartu)
+      const qrSize = 540;
+      const qrX = (cardWidth - qrSize) / 2;
+      const qrY = 50; // Margin atas dari list biru
+
+      // Pastikan gambar sudah load
+      if (img.complete && img.naturalHeight !== 0) {
+          ctx.drawImage(img, qrX, qrY, qrSize, qrSize);
+      } else {
+          // Fallback jika gambar belum load (sangat jarang terjadi di modal)
+          alert("Tunggu gambar QR Code muncul sepenuhnya.");
+          return;
+      }
+
+      // 6. Tulis Teks Informasi
+      ctx.textAlign = "center";
+
+      // ID Lapak (Besar & Tebal)
+      ctx.fillStyle = "#1e293b"; // Slate-800
+      ctx.font = "bold 60px sans-serif";
+      ctx.fillText(id, cardWidth / 2, qrY + qrSize + 70);
+
+      // Nama Pedagang (Sedang)
+      ctx.fillStyle = "#334155"; // Slate-700
+      ctx.font = "bold 40px sans-serif";
+      // Handle nama panjang dengan simple truncate logic jika perlu, tapi canvas basic wrap text susah
+      ctx.fillText(name, cardWidth / 2, qrY + qrSize + 130);
+
+      // Status Warga (Badge Style Manual)
+      // ctx.fillStyle = "#eff6ff"; // Blue-50 Background
+      // ctx.fillRect(...) // Bisa tambah kotak background jika mau ribet, teks saja sudah cukup rapi
+      ctx.fillStyle = "#2563eb"; // Blue-600 Text
+      ctx.font = "bold 30px sans-serif";
+      ctx.fillText(status, cardWidth / 2, qrY + qrSize + 180);
+      
+      // Footer
+      ctx.fillStyle = "#94a3b8"; // Slate-400
+      ctx.font = "italic 20px sans-serif";
+      ctx.fillText("Pasar UMKM Al Ikhlas", cardWidth / 2, cardHeight - 40);
+
+      // 7. Download
+      const link = document.createElement('a');
+      link.download = `KARTU_QR_${id}.png`;
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+  }
+</script>

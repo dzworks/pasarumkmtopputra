@@ -1,0 +1,6 @@
+{
+  "name": "PasarKaget",
+  "description": "Aplikasi PasarKaget - Keuangan & Retribusi Pasar UMKM DKM Al Ikhlas Top Putra berbasis React, Tailwind CSS, dan Google Apps Script / Google Sheets.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

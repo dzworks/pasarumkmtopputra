@@ -1,0 +1,75 @@
+STRUKTUR DATABASE GOOGLE SHEETS - KEUANGAN PASAR UMKM,,,
+,,,
+DKM Al Ikhlas Top Putra,,,
+,,,
+"Buatlah file spreadsheet baru, dan buat 6 Sheet (Tab) dengan nama dan kolom sebagai berikut.",,,
+,,,
+1. Sheet: Master_Petugas,,,
+,,,
+Digunakan untuk sistem Login.,,,
+Kolom,Nama Header,Tipe Data,Contoh Data
+A,Username,Teks,admin
+B,Password,Teks,admin123
+C,Nama_Lengkap,Teks,BUDI SUDARSONO
+D,Role,Teks,Petugas / Admin
+2. Sheet: Master_Lapak,,,
+,,,
+Digunakan untuk Scan QR & Database Penyewa.,,,
+Kolom,Nama Header,Tipe Data,Contoh Data
+A,ID_Lapak,Teks (Unik),BLOK-A-01
+B,Nama_Penyewa,Teks,Bu Susi
+C,Status,Teks,Aktif / Kosong
+D,QR_Image,Formula*,(Lihat Catatan di bawah)
+,,,
+"Catatan: Untuk kolom D (QR_Image), Anda bisa memasukkan rumus ini di baris ke-2: =IMAGE(""https://chart.googleapis.com/chart?chs=150x150&cht=qr&chl="" & A2) lalu tarik ke bawah. Ini otomatis membuat gambar QR.",,,
+3. Sheet: Trans_Retribusi,,,
+,,,
+Menyimpan data pembayaran dari pedagang (Lapak).,,,
+Kolom,Nama Header,Tipe Data,Keterangan
+A,Timestamp,Date/Time,Waktu input otomatis
+B,ID_Transaksi,Teks,Auto-gen (misal: RET-178823)
+C,ID_Lapak,Teks,Hasil Scan (BLOK-A-01)
+D,Nama_Penyewa,Teks,Nama saat transaksi terjadi
+E,Nominal,Angka,10000
+F,Petugas,Teks,Nama petugas yang input
+G,Minggu_Ke,Angka,Rumus WEEKNUM (Opsional)
+4. Sheet: Trans_Umum,,,
+,,,
+"Menyimpan pemasukan non-lapak (Parkir, Toilet, Sumbangan).",,,
+Kolom,Nama Header,Tipe Data,Keterangan
+A,Timestamp,Date/Time,Waktu input otomatis
+B,ID_Transaksi,Teks,Auto-gen (misal: UM-99281)
+C,Kategori,Dropdown,Parkir Motor / Mobil / Toilet
+D,Keterangan,Teks,"""Shift Pagi"""
+E,Nominal,Angka,50000
+F,Petugas,Teks,Nama petugas yang input
+5. Sheet: Trans_Operasional,,,
+,,,
+Menyimpan pengeluaran belanja harian.,,,
+Kolom,Nama Header,Tipe Data,Keterangan
+A,Timestamp,Date/Time,Waktu input otomatis
+B,ID_Transaksi,Teks,Auto-gen (misal: OUT-1123)
+C,Kategori,Dropdown,Kebersihan / Konsumsi / ATK
+D,Item,Teks,"""Beli Es Batu & Kopi"""
+E,Nominal,Angka,15000
+F,Link_Foto,URL,Link Google Drive (jika upload)
+G,Petugas,Teks,Nama petugas yang input
+6. Sheet: Rekap_Harian,,,
+,,,
+Menyimpan histori Tutup Buku (Log Permanen).,,,
+Kolom,Nama Header,Keterangan,
+A,Tanggal,Tanggal Tutup Buku (dd/mm/yyyy),
+B,Total_Pemasukan,Sum (Retribusi + Umum),
+C,Total_Pengeluaran,Sum (Operasional),
+D,Laba_Bersih,Pemasukan - Pengeluaran,
+E,Kas_Masjid,50% x Laba Bersih,
+E,Kas_Blok,50% x Laba Bersih,
+F,Waktu_Kunci,Jam saat tombol ditekan,
+G,Petugas,Siapa yang melakukan tutup buku,
+Tips Penting:,,,
+,,,
+"Format Angka: Pastikan kolom ""Nominal"" di semua sheet di-format sebagai Number (Angka) agar bisa dihitung, jangan Text.",,,
+,,,
+"Jangan Ubah Nama Header: Script (Google Apps Script) biasanya membaca data berdasarkan urutan kolom atau nama header. Jika header diubah, script harus disesuaikan.",,,
+,,,
+"ID Folder: Siapkan satu Folder di Google Drive untuk menampung foto struk (jika fitur upload foto digunakan), Anda akan membutuhkan ID Folder tersebut nanti di script.",,,
